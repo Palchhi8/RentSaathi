@@ -8,13 +8,14 @@ from sqlalchemy.pool import StaticPool
 
 from app.db import Base, get_db, init_db
 from app.main import app
-from app.models import Booking
+from app.models import Booking, Owner
+from app.services.auth import create_access_token, hash_password
 from app.services.bookings import move
 
 
 @pytest.fixture
 def client_and_db():
-    """Create a fresh in-memory SQLite database and TestClient for each test using StaticPool."""
+    """Create a fresh in-memory SQLite database, owner, and TestClient for each test using StaticPool."""
     test_engine = create_engine(
         "sqlite:///:memory:",
         connect_args={"check_same_thread": False},
@@ -23,17 +24,27 @@ def client_and_db():
     init_db(engine_override=test_engine)
     TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=test_engine)
 
+    # Pre-seed owner for owner-protected API calls
+    db = TestingSessionLocal()
+    owner = Owner(email="owner@rentsaathi.com", password_hash=hash_password("ownerpassword123"))
+    db.add(owner)
+    db.commit()
+    token = create_access_token(owner)
+    db.close()
+
+    auth_headers = {"Authorization": f"Bearer {token}"}
+
     def override_get_db():
-        db = TestingSessionLocal()
+        session = TestingSessionLocal()
         try:
-            yield db
+            yield session
         finally:
-            db.close()
+            session.close()
 
     app.dependency_overrides[get_db] = override_get_db
 
     with TestClient(app) as test_client:
-        yield test_client, TestingSessionLocal
+        yield test_client, TestingSessionLocal, auth_headers
 
     app.dependency_overrides.clear()
     Base.metadata.drop_all(bind=test_engine)
@@ -44,10 +55,10 @@ def client_and_db():
 # -----------------------------------------------------------------------------
 
 def test_settings_lazy_creation_and_update(client_and_db):
-    client, _ = client_and_db
+    client, _, headers = client_and_db
 
-    # 1. First read creates lazily with neutral defaults
-    res = client.get("/settings")
+    # 1. First read creates lazily with neutral defaults (owner auth)
+    res = client.get("/settings", headers=headers)
     assert res.status_code == 200
     data = res.json()
     assert data["advance_percent"] == 20.0
@@ -64,14 +75,14 @@ def test_settings_lazy_creation_and_update(client_and_db):
         "rate_limit_per_minute": 15,
         "daily_llm_call_cap": 600,
     }
-    put_res = client.put("/settings", json=update_payload)
+    put_res = client.put("/settings", json=update_payload, headers=headers)
     assert put_res.status_code == 200
     updated = put_res.json()
     assert updated["shop_name"] == "Goa Beach Scooters"
     assert updated["advance_percent"] == 25.0
 
     # 3. Read again to verify persistence
-    get_again = client.get("/settings")
+    get_again = client.get("/settings", headers=headers)
     assert get_again.json()["shop_name"] == "Goa Beach Scooters"
 
 
@@ -80,7 +91,7 @@ def test_settings_lazy_creation_and_update(client_and_db):
 # -----------------------------------------------------------------------------
 
 def test_vehicles_crud_and_types(client_and_db):
-    client, _ = client_and_db
+    client, _, headers = client_and_db
 
     # 1. Initially empty
     res = client.get("/vehicles")
@@ -94,7 +105,7 @@ def test_vehicles_crud_and_types(client_and_db):
         "price_per_day": 500.0,
         "active": True,
     }
-    create_res = client.post("/vehicles", json=v_data)
+    create_res = client.post("/vehicles", json=v_data, headers=headers)
     assert create_res.status_code == 201
     created_v = create_res.json()
     assert created_v["id"] is not None
@@ -103,11 +114,11 @@ def test_vehicles_crud_and_types(client_and_db):
     assert created_v["price_per_day"] == 500.0
 
     # 3. Validation failure: price_per_day <= 0
-    bad_res = client.post("/vehicles", json={"name": "Bike", "type": "bike", "price_per_day": -100})
+    bad_res = client.post("/vehicles", json={"name": "Bike", "type": "bike", "price_per_day": -100}, headers=headers)
     assert bad_res.status_code == 422
 
     # 4. Create second vehicle of different type
-    client.post("/vehicles", json={"name": "Royal Enfield Classic 350", "type": "BIKE", "price_per_day": 1200.0})
+    client.post("/vehicles", json={"name": "Royal Enfield Classic 350", "type": "BIKE", "price_per_day": 1200.0}, headers=headers)
 
     # 5. Distinct vehicle types
     types_res = client.get("/vehicle-types")
@@ -116,19 +127,19 @@ def test_vehicles_crud_and_types(client_and_db):
 
     # 6. Update vehicle details
     v_id = created_v["id"]
-    put_res = client.put(f"/vehicles/{v_id}", json={"name": "Honda Activa 6G DLX", "type": "scooter", "price_per_day": 550.0})
+    put_res = client.put(f"/vehicles/{v_id}", json={"name": "Honda Activa 6G DLX", "type": "scooter", "price_per_day": 550.0}, headers=headers)
     assert put_res.status_code == 200
     assert put_res.json()["name"] == "Honda Activa 6G DLX"
     assert put_res.json()["price_per_day"] == 550.0
 
     # 7. PATCH active status
-    patch_res = client.patch(f"/vehicles/{v_id}/active", json={"active": False})
+    patch_res = client.patch(f"/vehicles/{v_id}/active", json={"active": False}, headers=headers)
     assert patch_res.status_code == 200
     assert patch_res.json()["active"] is False
 
     # 404 for non-existent vehicle
-    assert client.put("/vehicles/9999", json={"name": "None", "type": "bike", "price_per_day": 100}).status_code == 404
-    assert client.patch("/vehicles/9999/active", json={"active": True}).status_code == 404
+    assert client.put("/vehicles/9999", json={"name": "None", "type": "bike", "price_per_day": 100}, headers=headers).status_code == 404
+    assert client.patch("/vehicles/9999/active", json={"active": True}, headers=headers).status_code == 404
 
 
 # -----------------------------------------------------------------------------
@@ -136,10 +147,10 @@ def test_vehicles_crud_and_types(client_and_db):
 # -----------------------------------------------------------------------------
 
 def test_bookings_flow_and_double_booking_prevention(client_and_db):
-    client, SessionLocal = client_and_db
+    client, SessionLocal, headers = client_and_db
 
     # Create an active vehicle first
-    v_res = client.post("/vehicles", json={"name": "Activa", "type": "scooter", "price_per_day": 500.0})
+    v_res = client.post("/vehicles", json={"name": "Activa", "type": "scooter", "price_per_day": 500.0}, headers=headers)
     v_id = v_res.json()["id"]
 
     # Test wrong date order in availability check -> 422
@@ -215,19 +226,19 @@ def test_bookings_flow_and_double_booking_prevention(client_and_db):
     assert handover_res.status_code == 201
     assert handover_res.json()["total_amount"] == 1500.0
 
-    # Test GET /bookings and GET /bookings/{id}
-    all_bookings = client.get("/bookings").json()
+    # Test GET /bookings and GET /bookings/{id} (protected by owner auth)
+    all_bookings = client.get("/bookings", headers=headers).json()
     assert len(all_bookings) == 2
-    get_one = client.get(f"/bookings/{b1['id']}")
+    get_one = client.get(f"/bookings/{b1['id']}", headers=headers)
     assert get_one.status_code == 200
     assert get_one.json()["id"] == b1["id"]
-    assert client.get("/bookings/99999").status_code == 404
+    assert client.get("/bookings/99999", headers=headers).status_code == 404
 
     # Cancel the handover booking (quoted -> cancelled)
     handover_id = handover_res.json()["id"]
-    cancel_res = client.post(f"/bookings/{handover_id}/cancel")
+    cancel_res = client.post(f"/bookings/{handover_id}/cancel", headers=headers)
     assert cancel_res.status_code == 200
     assert cancel_res.json()["status"] == "cancelled"
 
     # Non-existent booking cancel -> 404
-    assert client.post("/bookings/99999/cancel").status_code == 404
+    assert client.post("/bookings/99999/cancel", headers=headers).status_code == 404
