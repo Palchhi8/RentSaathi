@@ -1,0 +1,5 @@
+# RentSaathi: Build Notes & Snag Log
+
+- **Snag 1 (Vision/OpenCV):** ORB homography warp creates zero-padded margins along transformed image borders that register as large difference contours; resolved by warping a valid binary mask and eroding boundaries before computing image difference.
+- **Snag 2 (Vision/Lighting):** Global lighting or shadow gradient shifts caused false-positive difference contours on clean vehicles; resolved by normalizing luminance offset between aligned pickup and return photos prior to thresholding.
+- **Snag 3 (Vision/LLM):** LLM vision models occasionally wrap JSON outputs in markdown code fences or explanatory conversational text; resolved with regex-based defensive extraction and a single structured retry before falling back safely.
