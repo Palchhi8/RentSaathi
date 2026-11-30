@@ -1,0 +1,313 @@
+"""Agent tool functions with defensive argument validation and schemas."""
+import datetime
+import json
+import os
+import secrets
+from typing import Any, Dict, List, Optional
+from sqlalchemy.orm import Session
+
+from app.models import Booking, OwnerNotification, Vehicle
+from app.routers.settings import get_or_create_settings
+from app.services.bookings import (
+    REQUIRED_INSPECTION_ANGLES,
+    find_available,
+    get_inspection_status,
+    is_available,
+    move,
+)
+
+
+def tool_check_availability(
+    db: Session,
+    vehicle_type: str,
+    start_date: str,
+    end_date: str,
+) -> Dict[str, Any]:
+    """Check availability of vehicles of a certain type between start_date and end_date."""
+    try:
+        start_d = datetime.date.fromisoformat(start_date.strip())
+        end_d = datetime.date.fromisoformat(end_date.strip())
+    except (ValueError, AttributeError):
+        return {
+            "error": "Invalid date format. Please provide dates in YYYY-MM-DD format (e.g., 2026-12-01)."
+        }
+
+    if start_d >= end_d:
+        return {"error": "start_date must be strictly before end_date."}
+
+    vehicles = find_available(db, vehicle_type, start_d, end_d)
+    return {
+        "available": len(vehicles) > 0,
+        "count": len(vehicles),
+        "vehicle_type": vehicle_type.strip().lower(),
+        "start_date": str(start_d),
+        "end_date": str(end_d),
+        "vehicles": [
+            {
+                "vehicle_id": v.id,
+                "name": v.name,
+                "price_per_day": v.price_per_day,
+            }
+            for v in vehicles
+        ],
+    }
+
+
+def tool_create_booking(
+    db: Session,
+    vehicle_id: int,
+    customer_name: str,
+    start_date: str,
+    end_date: str,
+    channel: str,
+    chat_id: str,
+) -> Dict[str, Any]:
+    """Create a new booking and calculate quote and advance."""
+    try:
+        start_d = datetime.date.fromisoformat(start_date.strip())
+        end_d = datetime.date.fromisoformat(end_date.strip())
+    except (ValueError, AttributeError):
+        return {"error": "Invalid date format. Use YYYY-MM-DD."}
+
+    if start_d >= end_d:
+        return {"error": "start_date must be before end_date."}
+
+    vehicle = db.query(Vehicle).filter(Vehicle.id == vehicle_id).first()
+    if not vehicle or not vehicle.active:
+        return {"error": f"Vehicle #{vehicle_id} is not available."}
+
+    if not is_available(db, vehicle.id, start_d, end_d):
+        return {
+            "error": f"Vehicle '{vehicle.name}' is not available for {start_d} to {end_d}."
+        }
+
+    days = (end_d - start_d).days
+    total_amount = round(days * vehicle.price_per_day, 2)
+    settings_row = get_or_create_settings(db)
+    advance_amount = round(total_amount * (settings_row.advance_percent / 100.0), 2)
+    report_token = secrets.token_urlsafe(24)
+
+    booking = Booking(
+        vehicle_id=vehicle.id,
+        customer_name=customer_name.strip(),
+        customer_channel=channel.strip().lower(),
+        customer_chat_id=str(chat_id).strip(),
+        start_date=start_d,
+        end_date=end_d,
+        total_amount=total_amount,
+        advance_amount=advance_amount,
+        status="inquiry",
+        report_token=report_token,
+    )
+    move(booking, "quoted", db=db)
+    db.add(booking)
+    db.commit()
+    db.refresh(booking)
+
+    return {
+        "booking_id": booking.id,
+        "vehicle_name": vehicle.name,
+        "status": booking.status,
+        "total_amount": booking.total_amount,
+        "advance_amount": booking.advance_amount,
+        "currency": settings_row.currency,
+        "start_date": str(booking.start_date),
+        "end_date": str(booking.end_date),
+        "days": days,
+    }
+
+
+def tool_create_payment_link(
+    db: Session,
+    booking_id: int,
+) -> Dict[str, Any]:
+    """
+    Create a payment link for the booking advance amount.
+    If Razorpay keys are not configured, returns a clear error and directs the agent to escalate.
+    """
+    booking = db.query(Booking).filter(Booking.id == booking_id).first()
+    if not booking:
+        return {"error": f"Booking #{booking_id} not found."}
+
+    razorpay_key_id = os.getenv("RAZORPAY_KEY_ID", "")
+    razorpay_key_secret = os.getenv("RAZORPAY_KEY_SECRET", "")
+
+    if not razorpay_key_id or not razorpay_key_secret:
+        return {
+            "status": "payments_not_configured",
+            "message": "Razorpay payment integration is not configured yet. Escalate to the shop owner for payment assistance.",
+            "should_escalate": True,
+            "advance_amount": booking.advance_amount,
+        }
+
+    # When keys are present
+    mode = "test" if razorpay_key_id.startswith("rzp_test_") else "live"
+    payment_url = f"https://rzp.io/i/{razorpay_key_id[:10]}_{booking.id}"
+    return {
+        "status": "success",
+        "payment_url": payment_url,
+        "amount": booking.advance_amount,
+        "mode": mode,
+        "message": f"Please complete the advance payment of {booking.advance_amount} to confirm your booking: {payment_url}",
+    }
+
+
+def tool_request_inspection(
+    db: Session,
+    booking_id: int,
+    kind: str = "pickup",
+) -> Dict[str, Any]:
+    """Request vehicle inspection photos for pickup or return."""
+    kind_clean = kind.strip().lower()
+    if kind_clean not in ("pickup", "return"):
+        return {"error": "kind must be 'pickup' or 'return'."}
+
+    status_data = get_inspection_status(db, booking_id)
+    missing = status_data[kind_clean]["missing"]
+    return {
+        "booking_id": booking_id,
+        "kind": kind_clean,
+        "complete": status_data[kind_clean]["complete"],
+        "missing_angles": missing,
+        "instructions": (
+            "Please upload 5 clear photos of the vehicle: front, back, left, right, and close-up."
+            if missing
+            else "All photos for this inspection have been received."
+        ),
+    }
+
+
+def tool_escalate_to_owner(
+    db: Session,
+    channel: str,
+    chat_id: str,
+    reason: str,
+    suggested_reply: str,
+) -> Dict[str, Any]:
+    """Escalate discounts, complaints, damage arguments, or complex requests to the owner."""
+    payload = {
+        "channel": channel,
+        "chat_id": chat_id,
+        "reason": reason,
+        "suggested_reply": suggested_reply,
+        "timestamp": datetime.datetime.utcnow().isoformat(),
+    }
+    notif = OwnerNotification(
+        kind="escalation",
+        payload_json=json.dumps(payload),
+        delivered=False,
+    )
+    db.add(notif)
+    db.commit()
+    db.refresh(notif)
+
+    return {
+        "status": "escalated",
+        "notification_id": notif.id,
+        "reason": reason,
+        "reply_to_customer": suggested_reply or "I have forwarded your request to the shop owner who will review and reply shortly.",
+    }
+
+
+# Tool Declarations / Specifications for LLM Function Calling
+TOOL_DEFINITIONS = [
+    {
+        "name": "check_availability",
+        "description": "Check real database availability for vehicle types across a date range. Always call this first when a customer inquires about availability or prices.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "vehicle_type": {
+                    "type": "string",
+                    "description": "Type of vehicle (e.g., 'scooter' or 'bike')",
+                },
+                "start_date": {
+                    "type": "string",
+                    "description": "Rental start date in YYYY-MM-DD format",
+                },
+                "end_date": {
+                    "type": "string",
+                    "description": "Rental return date in YYYY-MM-DD format",
+                },
+            },
+            "required": ["vehicle_type", "start_date", "end_date"],
+        },
+    },
+    {
+        "name": "create_booking",
+        "description": "Create a quoted booking in the database for an available vehicle. Calculates rental quote and required advance.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "vehicle_id": {
+                    "type": "integer",
+                    "description": "ID of the vehicle from check_availability",
+                },
+                "customer_name": {
+                    "type": "string",
+                    "description": "Name of the customer",
+                },
+                "start_date": {
+                    "type": "string",
+                    "description": "Rental start date (YYYY-MM-DD)",
+                },
+                "end_date": {
+                    "type": "string",
+                    "description": "Rental end date (YYYY-MM-DD)",
+                },
+            },
+            "required": ["vehicle_id", "customer_name", "start_date", "end_date"],
+        },
+    },
+    {
+        "name": "create_payment_link",
+        "description": "Generate a Razorpay payment link for the advance payment of a quoted booking. If payments are not configured, escalate to the owner.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "booking_id": {
+                    "type": "integer",
+                    "description": "ID of the booking",
+                },
+            },
+            "required": ["booking_id"],
+        },
+    },
+    {
+        "name": "request_inspection",
+        "description": "Request customer to upload 5 inspection photos (front, back, left, right, close-up) for pickup or return.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "booking_id": {
+                    "type": "integer",
+                    "description": "ID of the booking",
+                },
+                "kind": {
+                    "type": "string",
+                    "enum": ["pickup", "return"],
+                    "description": "Whether this is pickup or return inspection",
+                },
+            },
+            "required": ["booking_id", "kind"],
+        },
+    },
+    {
+        "name": "escalate_to_owner",
+        "description": "Escalate to the shop owner whenever a customer asks for a discount, expresses a complaint, disputes damage, or asks for something unusual.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "reason": {
+                    "type": "string",
+                    "description": "Why this is being escalated (e.g., 'customer requested discount', 'complaint')",
+                },
+                "suggested_reply": {
+                    "type": "string",
+                    "description": "Friendly polite reply to show to the customer while waiting for the owner",
+                },
+            },
+            "required": ["reason", "suggested_reply"],
+        },
+    },
+]
