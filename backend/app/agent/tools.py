@@ -125,14 +125,14 @@ def tool_create_payment_link(
     Create a payment link for the booking advance amount.
     If Razorpay keys are not configured, returns a clear error and directs the agent to escalate.
     """
+    from app.services.payments import create_razorpay_payment_link, razorpay_mode
+
     booking = db.query(Booking).filter(Booking.id == booking_id).first()
     if not booking:
         return {"error": f"Booking #{booking_id} not found."}
 
-    razorpay_key_id = os.getenv("RAZORPAY_KEY_ID", "")
-    razorpay_key_secret = os.getenv("RAZORPAY_KEY_SECRET", "")
-
-    if not razorpay_key_id or not razorpay_key_secret:
+    mode = razorpay_mode()
+    if mode == "not_configured":
         return {
             "status": "payments_not_configured",
             "message": "Razorpay payment integration is not configured yet. Escalate to the shop owner for payment assistance.",
@@ -140,16 +140,21 @@ def tool_create_payment_link(
             "advance_amount": booking.advance_amount,
         }
 
-    # When keys are present
-    mode = "test" if razorpay_key_id.startswith("rzp_test_") else "live"
-    payment_url = f"https://rzp.io/i/{razorpay_key_id[:10]}_{booking.id}"
-    return {
-        "status": "success",
-        "payment_url": payment_url,
-        "amount": booking.advance_amount,
-        "mode": mode,
-        "message": f"Please complete the advance payment of {booking.advance_amount} to confirm your booking: {payment_url}",
-    }
+    try:
+        res = create_razorpay_payment_link(db, booking_id)
+        return {
+            "status": "success",
+            "payment_url": res["payment_url"],
+            "amount": booking.advance_amount,
+            "mode": mode,
+            "message": res["message"],
+        }
+    except Exception as e:
+        return {
+            "status": "error",
+            "message": f"Failed to generate payment link: {str(e)}. Escalate to owner.",
+            "should_escalate": True,
+        }
 
 
 def tool_request_inspection(

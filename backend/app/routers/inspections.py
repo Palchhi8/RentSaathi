@@ -20,8 +20,9 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.db import get_db
-from app.dependencies import verify_bot_key
+from app.dependencies import get_current_owner, verify_bot_key
 from app.models import Booking, DamageReport, Inspection, InspectionPhoto, Owner
+from app.schemas.reports import DecisionRequest, DecisionResponse
 from app.services.auth import decode_access_token
 from app.services.bookings import (
     REQUIRED_INSPECTION_ANGLES,
@@ -29,6 +30,7 @@ from app.services.bookings import (
     move,
     normalize_angle,
 )
+from app.services.reports import apply_owner_decision
 from app.vision.compare import compare_inspection
 
 router = APIRouter(tags=["inspections"])
@@ -281,6 +283,41 @@ def compare_booking_inspections(
         "overall_confidence": compare_res["overall_confidence"],
         "angles": compare_res["angles"],
     }
+
+
+@router.post("/reports/{report_id}/decision", response_model=DecisionResponse)
+def record_damage_decision(
+    report_id: int,
+    payload: DecisionRequest,
+    db: Session = Depends(get_db),
+    _owner: Owner = Depends(get_current_owner),
+):
+    """
+    Owner approval or dismissal of referee damage findings.
+    Confirm damage accepts an approved damage charge; Dismiss sets charge to 0.
+    Generates final PDF invoice and moves booking to 'closed'.
+    """
+    try:
+        report = apply_owner_decision(
+            db=db,
+            report_id=report_id,
+            decision=payload.decision,
+            damage_charge=payload.damage_charge or 0.0,
+        )
+        booking = db.query(Booking).filter(Booking.id == report.booking_id).first()
+        return DecisionResponse(
+            status="success",
+            report_id=report.id,
+            booking_id=report.booking_id,
+            decision=report.owner_decision,
+            damage_charge=report.damage_charge or 0.0,
+            booking_status=booking.status if booking else "closed",
+        )
+    except ValueError as ve:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(ve),
+        )
 
 
 @router.get("/files/{file_path:path}")

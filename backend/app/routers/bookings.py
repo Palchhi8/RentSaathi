@@ -1,8 +1,10 @@
 """Bookings and availability router."""
 import datetime
+import os
 import secrets
 from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
+from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from app.db import get_db
@@ -14,12 +16,14 @@ from app.schemas.bookings import (
     BookingCreate,
     BookingResponse,
 )
+from app.services.auth import decode_access_token
 from app.services.bookings import (
     IllegalStatusTransitionError,
     find_available,
     is_available,
     move,
 )
+from app.services.invoice import generate_invoice_pdf
 
 router = APIRouter(tags=["bookings"])
 
@@ -172,3 +176,56 @@ def cancel_booking(
     db.commit()
     db.refresh(booking)
     return booking
+
+
+@router.get("/bookings/{booking_id}/invoice")
+def get_booking_invoice(
+    booking_id: int,
+    token: Optional[str] = Query(None, description="Public report token"),
+    authorization: Optional[str] = Header(None),
+    db: Session = Depends(get_db),
+):
+    """
+    Retrieve or download the invoice PDF for a booking.
+    Accessible to the authenticated owner OR via a valid booking report token.
+    """
+    booking = db.query(Booking).filter(Booking.id == booking_id).first()
+    if not booking:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Booking #{booking_id} not found",
+        )
+
+    is_authorized = False
+
+    # Check owner authorization if header present
+    if authorization and authorization.startswith("Bearer "):
+        jwt_token = authorization[7:].strip()
+        try:
+            payload = decode_access_token(jwt_token)
+            owner_id = int(payload.get("sub"))
+            owner = db.query(Owner).filter(Owner.id == owner_id).first()
+            if owner:
+                is_authorized = True
+        except Exception:
+            is_authorized = False
+
+    # Check report token if not authorized via owner
+    if not is_authorized and token:
+        if booking.report_token == token.strip():
+            is_authorized = True
+
+    if not is_authorized:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Access denied. Owner authentication or valid report token required to view invoice.",
+        )
+
+    # Generate invoice PDF if it does not already exist
+    invoice_path = generate_invoice_pdf(booking, db)
+
+    return FileResponse(
+        invoice_path,
+        media_type="application/pdf",
+        filename=f"invoice_booking_{booking_id}.pdf",
+    )

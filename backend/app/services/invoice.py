@@ -1,0 +1,206 @@
+"""Invoice generation service using reportlab.
+
+Per PROJECT_SPEC.md:
+"services/invoice.py producing a PDF with reportlab: booking details, rental amount,
+advance paid, approved damage charge, total due."
+"""
+import datetime
+import os
+from typing import Optional
+
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+from reportlab.platypus import HRFlowable, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+from sqlalchemy.orm import Session
+
+from app.models import Booking, Setting, Vehicle
+from app.routers.settings import get_or_create_settings
+
+UPLOAD_ROOT = os.path.abspath("uploads")
+
+
+def generate_invoice_pdf(
+    booking: Booking,
+    db: Session,
+    out_path: Optional[str] = None,
+) -> str:
+    """
+    Generate a professional PDF invoice for a booking using reportlab.
+    Calculates rental amount, advance paid, approved damage charge, and total due.
+    Saves to uploads/{booking.id}/invoice.pdf and returns the file path.
+    """
+    if out_path:
+        dest_path = os.path.abspath(out_path)
+    else:
+        dest_dir = os.path.join(UPLOAD_ROOT, str(booking.id))
+        os.makedirs(dest_dir, exist_ok=True)
+        dest_path = os.path.join(dest_dir, "invoice.pdf")
+
+    os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+
+    shop_settings = get_or_create_settings(db)
+    shop_name = shop_settings.shop_name or "RentSaathi Goa"
+    currency = shop_settings.currency or "INR"
+
+    # Fetch vehicle
+    vehicle = db.query(Vehicle).filter(Vehicle.id == booking.vehicle_id).first()
+    vehicle_name = vehicle.name if vehicle else "Two-Wheeler Rental"
+    daily_rate = vehicle.price_per_day if vehicle else 0.0
+
+    # Calculate financial numbers
+    days = max(1, (booking.end_date - booking.start_date).days)
+    rental_amount = float(booking.total_amount)
+    advance_paid = float(booking.advance_amount)
+
+    damage_charge = 0.0
+    owner_decision = "N/A"
+    if booking.damage_report:
+        owner_decision = booking.damage_report.owner_decision or "pending"
+        damage_charge = float(booking.damage_report.damage_charge or 0.0)
+
+    # Balance payable / total due
+    total_due = max(0.0, (rental_amount - advance_paid) + damage_charge)
+
+    # Build PDF with ReportLab
+    doc = SimpleDocTemplate(
+        dest_path,
+        pagesize=A4,
+        leftMargin=36,
+        rightMargin=36,
+        topMargin=36,
+        bottomMargin=36,
+    )
+
+    styles = getSampleStyleSheet()
+    title_style = ParagraphStyle(
+        "InvoiceTitle",
+        parent=styles["Heading1"],
+        fontSize=24,
+        leading=28,
+        textColor=colors.HexColor("#1e293b"),
+    )
+    subtitle_style = ParagraphStyle(
+        "InvoiceSubtitle",
+        parent=styles["Normal"],
+        fontSize=11,
+        textColor=colors.HexColor("#64748b"),
+    )
+    header_style = ParagraphStyle(
+        "InvoiceHeader",
+        parent=styles["Heading2"],
+        fontSize=14,
+        leading=18,
+        textColor=colors.HexColor("#0f172a"),
+    )
+    body_style = ParagraphStyle(
+        "InvoiceBody",
+        parent=styles["Normal"],
+        fontSize=10,
+        leading=14,
+        textColor=colors.HexColor("#334155"),
+    )
+    bold_body = ParagraphStyle(
+        "InvoiceBold",
+        parent=body_style,
+        fontName="Helvetica-Bold",
+    )
+
+    story = []
+
+    # 1. Header & Shop Info
+    story.append(Paragraph(f"<b>{shop_name}</b>", title_style))
+    story.append(Paragraph("Vehicle Rental Invoice & Return Settlement", subtitle_style))
+    story.append(Spacer(1, 15))
+    story.append(HRFlowable(width="100%", thickness=1, color=colors.HexColor("#cbd5e1")))
+    story.append(Spacer(1, 15))
+
+    # 2. Metadata Table
+    meta_data = [
+        [
+            Paragraph(f"<b>Invoice #:</b> INV-{booking.id:05d}", body_style),
+            Paragraph(f"<b>Date:</b> {datetime.date.today().isoformat()}", body_style),
+        ],
+        [
+            Paragraph(f"<b>Customer Name:</b> {booking.customer_name}", body_style),
+            Paragraph(f"<b>Booking Status:</b> {booking.status.upper()}", body_style),
+        ],
+        [
+            Paragraph(f"<b>Vehicle:</b> {vehicle_name}", body_style),
+            Paragraph(f"<b>Rental Duration:</b> {booking.start_date} to {booking.end_date} ({days} days)", body_style),
+        ],
+    ]
+    meta_table = Table(meta_data, colWidths=[260, 260])
+    meta_table.setStyle(
+        TableStyle([
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+            ("TOPPADDING", (0, 0), (-1, -1), 4),
+        ])
+    )
+    story.append(meta_table)
+    story.append(Spacer(1, 20))
+
+    # 3. Itemized Financial Table
+    story.append(Paragraph("<b>Itemized Charges & Payments</b>", header_style))
+    story.append(Spacer(1, 8))
+
+    item_rows = [
+        [
+            Paragraph("<b>Description</b>", bold_body),
+            Paragraph("<b>Rate / Calculation</b>", bold_body),
+            Paragraph(f"<b>Amount ({currency})</b>", bold_body),
+        ],
+        [
+            Paragraph(f"Vehicle Rental ({vehicle_name})", body_style),
+            Paragraph(f"{days} day(s) @ ₹{daily_rate:.2f}/day", body_style),
+            Paragraph(f"₹{rental_amount:.2f}", body_style),
+        ],
+        [
+            Paragraph("Advance Payment Received (Razorpay)", body_style),
+            Paragraph("Paid at booking confirmation", body_style),
+            Paragraph(f"-₹{advance_paid:.2f}", body_style),
+        ],
+    ]
+
+    # Damage charge row if applicable
+    if damage_charge > 0 or owner_decision != "N/A":
+        dec_desc = f"Owner Decision: {owner_decision.capitalize()}"
+        item_rows.append([
+            Paragraph("Approved Return Damage Charge", body_style),
+            Paragraph(dec_desc, body_style),
+            Paragraph(f"₹{damage_charge:.2f}", body_style),
+        ])
+
+    # Total Due row
+    item_rows.append([
+        Paragraph("<b>TOTAL BALANCE DUE:</b>", bold_body),
+        Paragraph("", body_style),
+        Paragraph(f"<b>₹{total_due:.2f}</b>", bold_body),
+    ])
+
+    item_table = Table(item_rows, colWidths=[240, 160, 120])
+    item_table.setStyle(
+        TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#f1f5f9")),
+            ("LINEBELOW", (0, 0), (-1, 0), 1.5, colors.HexColor("#94a3b8")),
+            ("LINEBELOW", (0, 1), (-1, -2), 0.5, colors.HexColor("#e2e8f0")),
+            ("LINEABOVE", (0, -1), (-1, -1), 1.5, colors.HexColor("#0f172a")),
+            ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#f8fafc")),
+            ("TOPPADDING", (0, 0), (-1, -1), 6),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+            ("ALIGN", (2, 0), (2, -1), "RIGHT"),
+        ])
+    )
+    story.append(item_table)
+    story.append(Spacer(1, 30))
+
+    # 4. Footer Note
+    footer_text = (
+        "Thank you for choosing RentSaathi! We hope you had a wonderful journey exploring Goa. "
+        "For any inquiries regarding this settlement, please contact the shop owner."
+    )
+    story.append(Paragraph(footer_text, subtitle_style))
+
+    doc.build(story)
+    return dest_path

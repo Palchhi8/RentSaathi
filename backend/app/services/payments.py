@@ -1,0 +1,230 @@
+"""Razorpay payments service: mode detection, payment links, and webhook processing.
+
+Per PROJECT_SPEC.md:
+"Payments: Razorpay (test mode now, live keys later with no code change), signed webhook."
+"In test mode, every payment message to the customer says it is a test payment with no real money."
+"Missing keys give a clear configuration error, never a fake link."
+"""
+import hashlib
+import hmac
+import json
+import logging
+import re
+from typing import Any, Dict, Optional, Tuple
+
+import razorpay
+from sqlalchemy.orm import Session
+
+from app.channels.base import ChannelAdapter
+from app.config import settings
+from app.models import Booking
+from app.services.bookings import move
+
+logger = logging.getLogger(__name__)
+
+
+def razorpay_mode() -> str:
+    """
+    Detect Razorpay mode from key prefix.
+    Returns:
+        'test' if key starts with 'rzp_test_'
+        'live' if key starts with 'rzp_live_'
+        'not_configured' if empty or invalid prefix
+    """
+    key = (settings.razorpay_key_id or "").strip()
+    if key.startswith("rzp_test_"):
+        return "test"
+    elif key.startswith("rzp_live_"):
+        return "live"
+    else:
+        return "not_configured"
+
+
+def create_razorpay_payment_link(db: Session, booking_id: int) -> Dict[str, Any]:
+    """
+    Create a Razorpay payment link for the booking's advance amount.
+    Enforces honest mode detection and clear error reporting when unconfigured.
+    """
+    mode = razorpay_mode()
+    if mode == "not_configured":
+        raise ValueError("Razorpay payment integration is not configured. Missing valid API keys.")
+
+    booking = db.query(Booking).filter(Booking.id == booking_id).first()
+    if not booking:
+        raise ValueError(f"Booking #{booking_id} not found.")
+
+    if not settings.razorpay_key_secret:
+        raise ValueError("Razorpay key secret is not configured.")
+
+    client = razorpay.Client(auth=(settings.razorpay_key_id, settings.razorpay_key_secret))
+
+    # Advance amount in paise
+    amount_paise = int(round(booking.advance_amount * 100))
+
+    data = {
+        "amount": amount_paise,
+        "currency": "INR",
+        "accept_partial": False,
+        "description": f"Advance payment for RentSaathi Booking #{booking.id}",
+        "customer": {
+            "name": booking.customer_name or "Customer",
+        },
+        "notes": {
+            "booking_id": str(booking.id),
+            "channel": booking.customer_channel,
+            "chat_id": booking.customer_chat_id,
+        },
+    }
+
+    try:
+        link_res = client.payment_link.create(data)
+        payment_url = link_res.get("short_url") or link_res.get("url") or f"https://rzp.io/i/{link_res.get('id')}"
+    except Exception as e:
+        logger.exception("Failed to create Razorpay payment link for booking %s: %s", booking_id, e)
+        raise RuntimeError(f"Razorpay API error: {str(e)}")
+
+    if mode == "test":
+        message = (
+            f"[TEST MODE - No real money will be charged]\n"
+            f"Please complete your advance payment of ₹{booking.advance_amount:.2f} to confirm Booking #{booking.id}:\n"
+            f"{payment_url}"
+        )
+    else:
+        message = (
+            f"Please complete your advance payment of ₹{booking.advance_amount:.2f} to confirm Booking #{booking.id}:\n"
+            f"{payment_url}"
+        )
+
+    return {
+        "status": "success",
+        "mode": mode,
+        "booking_id": booking.id,
+        "amount": booking.advance_amount,
+        "payment_url": payment_url,
+        "message": message,
+    }
+
+
+def verify_razorpay_signature(body_bytes: bytes, signature: str) -> bool:
+    """
+    Verify Razorpay webhook HMAC-SHA256 signature using settings.razorpay_webhook_secret.
+    """
+    secret = (settings.razorpay_webhook_secret or "").strip()
+    if not secret:
+        logger.error("RAZORPAY_WEBHOOK_SECRET is not configured.")
+        return False
+
+    if not signature:
+        return False
+
+    expected = hmac.new(
+        secret.encode("utf-8"),
+        body_bytes,
+        hashlib.sha256,
+    ).hexdigest()
+
+    return hmac.compare_digest(expected, signature.strip())
+
+
+def process_razorpay_webhook(
+    db: Session,
+    payload: Dict[str, Any],
+    adapter: Optional[ChannelAdapter] = None,
+) -> Dict[str, Any]:
+    """
+    Process verified Razorpay webhook payload idempotently.
+    Transitions booking: quoted -> advance_paid -> confirmed.
+    """
+    from app.services.conversation import notify_owner
+
+    # Extract booking_id from notes or description
+    booking_id = None
+
+    # Check payment_link entity notes
+    p_link = payload.get("payload", {}).get("payment_link", {}).get("entity", {})
+    if p_link and p_link.get("notes", {}).get("booking_id"):
+        try:
+            booking_id = int(p_link["notes"]["booking_id"])
+        except (ValueError, TypeError):
+            pass
+
+    # Check payment entity notes
+    if not booking_id:
+        payment = payload.get("payload", {}).get("payment", {}).get("entity", {})
+        if payment and payment.get("notes", {}).get("booking_id"):
+            try:
+                booking_id = int(payment["notes"]["booking_id"])
+            except (ValueError, TypeError):
+                pass
+
+    # Fallback to description regex
+    if not booking_id:
+        desc = p_link.get("description", "") or payment.get("description", "")
+        match = re.search(r"Booking #(\d+)", desc)
+        if match:
+            booking_id = int(match.group(1))
+
+    if not booking_id:
+        logger.warning("Could not extract booking_id from webhook payload.")
+        return {"status": "ignored", "reason": "booking_id_not_found"}
+
+    booking = db.query(Booking).filter(Booking.id == booking_id).first()
+    if not booking:
+        logger.warning("Booking #%s in webhook not found in database.", booking_id)
+        return {"status": "error", "message": f"Booking #{booking_id} not found"}
+
+    # Idempotency check: if already past quoted, ignore duplicate webhook cleanly
+    if booking.status in ("advance_paid", "confirmed", "picked_up", "returned", "under_review", "closed"):
+        logger.info("Duplicate webhook event ignored for Booking #%s (current status: %s)", booking.id, booking.status)
+        return {
+            "status": "already_processed",
+            "booking_id": booking.id,
+            "current_status": booking.status,
+        }
+
+    # Move status: quoted -> advance_paid -> confirmed
+    if booking.status == "inquiry":
+        move(booking, "quoted", db=db)
+    
+    if booking.status == "quoted":
+        move(booking, "advance_paid", db=db)
+        move(booking, "confirmed", db=db)
+        db.commit()
+        db.refresh(booking)
+
+        # Notify customer
+        cust_msg = (
+            f"✅ Payment received! Your Booking #{booking.id} is confirmed.\n\n"
+            f"When you arrive at the shop to pick up your vehicle, please send your 5 pickup inspection photos here."
+        )
+        if adapter and booking.customer_chat_id:
+            try:
+                import asyncio
+                coro = adapter.send_text(booking.customer_chat_id, cust_msg)
+                try:
+                    loop = asyncio.get_running_loop()
+                    loop.create_task(coro)
+                except RuntimeError:
+                    asyncio.run(coro)
+            except Exception as e:
+                logger.warning("Failed to notify customer %s of payment confirmation: %s", booking.customer_chat_id, e)
+
+        # Notify owner
+        notify_owner(
+            db=db,
+            kind="payment_confirmed",
+            payload={
+                "booking_id": booking.id,
+                "customer_name": booking.customer_name,
+                "advance_amount": booking.advance_amount,
+            },
+            adapter=adapter,
+        )
+
+        return {
+            "status": "confirmed",
+            "booking_id": booking.id,
+            "advance_amount": booking.advance_amount,
+        }
+
+    return {"status": "unhandled_status", "booking_status": booking.status}

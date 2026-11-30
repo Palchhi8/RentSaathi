@@ -339,6 +339,80 @@ def notify_owner(
     return notif
 
 
+async def send_owner_comparison_review(
+    db: Session,
+    booking: Booking,
+    report: DamageReport,
+    compare_res: Dict[str, Any],
+    adapter: Optional[ChannelAdapter] = None,
+) -> None:
+    """
+    Send owner message after each comparison: highlighted photo, description, confidence,
+    and buttons Confirm damage / Dismiss.
+    """
+    owner = db.query(Owner).first()
+    owner_chat_id = owner.telegram_chat_id if owner else None
+
+    # Always record OwnerNotification row in database
+    notify_owner(
+        db=db,
+        kind="damage_finding",
+        payload={
+            "booking_id": booking.id,
+            "report_id": report.id,
+            "new_damage": compare_res.get("overall_new_damage", False),
+            "confidence": compare_res.get("overall_confidence", 0.0),
+            "report_token": booking.report_token,
+        },
+        adapter=adapter,
+    )
+
+    if not owner_chat_id or adapter is None:
+        return
+
+    # Find the best representative angle
+    angles = compare_res.get("angles", [])
+    damaged_angles = [a for a in angles if a.get("new_damage")]
+    target_angle = damaged_angles[0] if damaged_angles else (angles[0] if angles else {})
+
+    desc = target_angle.get("description") or (
+        "New damage detected" if compare_res.get("overall_new_damage") else "No new damage detected"
+    )
+    conf = compare_res.get("overall_confidence", 0.0)
+    highlight_path = target_angle.get("highlight_path")
+
+    caption = (
+        f"🔍 [Inspection Review] Booking #{booking.id} ({booking.customer_name})\n"
+        f"AI Referee: {desc}\n"
+        f"Confidence: {int(conf * 100)}%"
+    )
+
+    if highlight_path and os.path.exists(highlight_path):
+        try:
+            await adapter.send_photo(chat_id=str(owner_chat_id), photo=highlight_path, caption=caption)
+        except Exception as e:
+            logger.warning("Failed to send highlight photo to owner: %s", e)
+    else:
+        try:
+            await adapter.send_text(chat_id=str(owner_chat_id), text=caption)
+        except Exception as e:
+            logger.warning("Failed to send review caption to owner: %s", e)
+
+    # Send interactive buttons: Confirm Damage / Dismiss
+    buttons = [
+        ("⚠️ Confirm Damage", f"decision:{report.id}:confirm"),
+        ("✅ Dismiss", f"decision:{report.id}:dismiss"),
+    ]
+    try:
+        await adapter.send_buttons(
+            chat_id=str(owner_chat_id),
+            text=f"Owner action required for Booking #{booking.id}:",
+            buttons=buttons,
+        )
+    except Exception as e:
+        logger.warning("Failed to send decision buttons to owner: %s", e)
+
+
 # --- Central Incoming Handler ---
 
 async def handle_incoming(
@@ -407,6 +481,25 @@ async def handle_incoming(
                     return {"type": "command", "text": link_success_msg}
                 except ValueError as ve:
                     return {"type": "command", "text": f"Linking failed: {str(ve)}"}
+
+            elif cleaned_text.startswith("/charge"):
+                parts = cleaned_text.split()
+                if len(parts) < 3:
+                    return {
+                        "type": "command",
+                        "text": "Usage: /charge <report_id> <amount_in_inr> (e.g. /charge 1 500)",
+                    }
+                try:
+                    rep_id = int(parts[1])
+                    charge_amt = float(parts[2])
+                    from app.services.reports import apply_owner_decision
+                    rep = apply_owner_decision(session, rep_id, "confirmed", charge_amt, adapter=adapter)
+                    return {
+                        "type": "command",
+                        "text": f"✅ Damage charge of ₹{charge_amt:.2f} confirmed for Booking #{rep.booking_id}. Rental closed. Invoice generated.",
+                    }
+                except Exception as e:
+                    return {"type": "command", "text": f"Error applying damage charge: {str(e)}"}
 
         # 3. Photo message handling
         if photo is not None:
@@ -519,16 +612,12 @@ async def handle_incoming(
                 move(booking, "under_review", db=session)
                 session.commit()
 
-                # Notify owner of damage referee findings
-                notify_owner(
+                # Notify owner with highlighted photo, description, confidence, and action buttons
+                await send_owner_comparison_review(
                     db=session,
-                    kind="damage_finding",
-                    payload={
-                        "booking_id": booking.id,
-                        "new_damage": compare_res.get("overall_new_damage", False),
-                        "confidence": compare_res.get("overall_confidence", 0.0),
-                        "report_token": booking.report_token,
-                    },
+                    booking=booking,
+                    report=report,
+                    compare_res=compare_res,
                     adapter=adapter,
                 )
 

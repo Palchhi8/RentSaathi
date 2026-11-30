@@ -16,6 +16,7 @@ from telegram import (
 )
 from telegram.ext import (
     Application,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
@@ -57,6 +58,10 @@ class TelegramAdapter(ChannelAdapter):
         app.add_handler(CommandHandler("start", self._on_start_command))
         app.add_handler(CommandHandler("help", self._on_help_command))
         app.add_handler(CommandHandler("link", self._on_link_command))
+        app.add_handler(CommandHandler("charge", self._on_charge_command))
+
+        # Inline button callbacks
+        app.add_handler(CallbackQueryHandler(self._on_callback_query))
 
         # Message handlers
         app.add_handler(MessageHandler(filters.PHOTO, self._on_photo_message))
@@ -172,6 +177,53 @@ class TelegramAdapter(ChannelAdapter):
         )
         if reply and reply.get("text"):
             await self.send_text(chat_id=chat_id, text=reply["text"])
+
+    async def _on_charge_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        from app.services.conversation import handle_incoming
+
+        chat_id = str(update.effective_chat.id)
+        raw_text = update.message.text if update.message else "/charge"
+        reply = await handle_incoming(
+            channel="telegram",
+            chat_id=chat_id,
+            text=raw_text,
+            adapter=self,
+        )
+        if reply and reply.get("text"):
+            await self.send_text(chat_id=chat_id, text=reply["text"])
+
+    async def _on_callback_query(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        query = update.callback_query
+        if not query or not query.data:
+            return
+
+        data = str(query.data)
+        if data.startswith("decision:"):
+            parts = data.split(":")
+            if len(parts) >= 3:
+                report_id = int(parts[1])
+                action = parts[2]
+
+                from app.db import SessionLocal
+                from app.services.reports import apply_owner_decision
+
+                db = SessionLocal()
+                try:
+                    if action == "dismiss":
+                        rep = apply_owner_decision(db, report_id, decision="dismissed", damage_charge=0.0, adapter=self)
+                        await query.answer("Dismissed successfully.")
+                        await query.edit_message_text(f"✅ Damage findings for Booking #{rep.booking_id} dismissed. Rental closed. Invoice generated.")
+                    elif action == "confirm":
+                        await query.answer("Confirm damage selected.")
+                        prompt_msg = (
+                            f"⚠️ Confirm Damage for Report #{report_id}:\n\n"
+                            f"Please reply with the damage charge using:\n"
+                            f"/charge {report_id} <amount_in_inr>\n"
+                            f"Example: /charge {report_id} 500"
+                        )
+                        await self.send_text(chat_id=str(query.message.chat_id), text=prompt_msg)
+                finally:
+                    db.close()
 
     async def _on_text_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         from app.services.conversation import handle_incoming
