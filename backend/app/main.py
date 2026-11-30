@@ -4,7 +4,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.db import init_db
-from app.routers import auth, bookings, owner, public, settings, vehicles
+from app.routers import auth, bookings, inspections, owner, public, settings, vehicles
 
 
 @asynccontextmanager
@@ -37,6 +37,7 @@ app.include_router(public.router)
 app.include_router(settings.router)
 app.include_router(vehicles.router)
 app.include_router(bookings.router)
+app.include_router(inspections.router)
 
 
 @app.get("/health", tags=["health"])
