@@ -1,0 +1,11 @@
+{
+  "clean": {
+    "expected_damage": false
+  },
+  "lighting": {
+    "expected_damage": false
+  },
+  "marked": {
+    "expected_damage": true
+  }
+}
