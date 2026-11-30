@@ -10,6 +10,7 @@ class Settings(BaseSettings):
     llm_model: str = Field(default="gemini-2.5-flash")
     jwt_secret: str = Field(default="rentsaathi_jwt_secret_dev_key_change_in_prod")
     bot_api_key: str = Field(default="")
+    telegram_bot_token: str = Field(default="")
 
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -28,6 +29,8 @@ class Settings(BaseSettings):
             self.jwt_secret = os.getenv("JWT_SECRET", "rentsaathi_jwt_secret_dev_key_change_in_prod")
         if not self.bot_api_key:
             self.bot_api_key = os.getenv("BOT_API_KEY", "")
+        if not self.telegram_bot_token:
+            self.telegram_bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "")
         return self
 
 

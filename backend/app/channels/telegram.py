@@ -1,0 +1,218 @@
+"""Telegram Channel Adapter using python-telegram-bot (v20+ async).
+
+Per PROJECT_SPEC.md:
+"Channels: Telegram (python-telegram-bot, polling) behind a channel adapter interface so WhatsApp can be added."
+"The Telegram code only translates between Telegram and handle_incoming."
+"""
+import io
+import logging
+import os
+from typing import Any, List, Optional, Tuple, Union
+
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Update,
+)
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+from app.channels.base import ChannelAdapter
+from app.config import settings
+
+logger = logging.getLogger(__name__)
+
+
+class TelegramAdapter(ChannelAdapter):
+    """
+    Channel adapter communicating with the Telegram Bot API.
+    Acts as a pure translation bridge between Telegram events and handle_incoming().
+    """
+
+    def __init__(self, token: Optional[str] = None) -> None:
+        self.token = token or settings.telegram_bot_token
+        self._app: Optional[Application] = None
+
+    @property
+    def bot(self):
+        if not self._app:
+            self._app = self.build_application()
+        return self._app.bot
+
+    def build_application(self) -> Application:
+        """Build and configure the python-telegram-bot Application instance."""
+        if not self.token:
+            raise ValueError(
+                "Telegram bot token is not configured. Set TELEGRAM_BOT_TOKEN in .env or settings."
+            )
+
+        app = Application.builder().token(self.token).build()
+
+        # Command handlers
+        app.add_handler(CommandHandler("start", self._on_start_command))
+        app.add_handler(CommandHandler("help", self._on_help_command))
+        app.add_handler(CommandHandler("link", self._on_link_command))
+
+        # Message handlers
+        app.add_handler(MessageHandler(filters.PHOTO, self._on_photo_message))
+        app.add_handler(MessageHandler(filters.TEXT & (~filters.COMMAND), self._on_text_message))
+
+        return app
+
+    # ChannelAdapter Protocol implementations
+    async def send_text(self, chat_id: str, text: str) -> bool:
+        """Send plain text message to Telegram chat."""
+        try:
+            await self.bot.send_message(chat_id=int(chat_id), text=text)
+            return True
+        except Exception as e:
+            logger.exception("Failed to send telegram text to chat %s: %s", chat_id, e)
+            return False
+
+    async def send_photo(
+        self,
+        chat_id: str,
+        photo: Union[str, bytes],
+        caption: Optional[str] = None,
+    ) -> bool:
+        """Send photo to Telegram chat."""
+        try:
+            if isinstance(photo, str):
+                if not os.path.exists(photo):
+                    logger.error("Photo path does not exist: %s", photo)
+                    return False
+                with open(photo, "rb") as f:
+                    await self.bot.send_photo(chat_id=int(chat_id), photo=f, caption=caption)
+            else:
+                bio = io.BytesIO(photo)
+                bio.name = "photo.jpg"
+                await self.bot.send_photo(chat_id=int(chat_id), photo=bio, caption=caption)
+            return True
+        except Exception as e:
+            logger.exception("Failed to send telegram photo to chat %s: %s", chat_id, e)
+            return False
+
+    async def send_buttons(
+        self,
+        chat_id: str,
+        text: str,
+        buttons: List[Tuple[str, str]],
+    ) -> bool:
+        """Send message with inline keyboard buttons."""
+        try:
+            keyboard = []
+            for label, val in buttons:
+                if val.startswith("http://") or val.startswith("https://"):
+                    keyboard.append([InlineKeyboardButton(text=label, url=val)])
+                else:
+                    keyboard.append([InlineKeyboardButton(text=label, callback_data=val)])
+            markup = InlineKeyboardMarkup(keyboard)
+            await self.bot.send_message(chat_id=int(chat_id), text=text, reply_markup=markup)
+            return True
+        except Exception as e:
+            logger.exception("Failed to send telegram buttons to chat %s: %s", chat_id, e)
+            return False
+
+    async def download_photo(self, photo_id: Any, dest_path: str) -> str:
+        """Download photo file by Telegram file_id or PhotoSize object."""
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(dest_path)), exist_ok=True)
+            if hasattr(photo_id, "get_file"):
+                tg_file = await photo_id.get_file()
+            else:
+                tg_file = await self.bot.get_file(str(photo_id))
+            await tg_file.download_to_drive(custom_path=dest_path)
+            return os.path.abspath(dest_path)
+        except Exception as e:
+            logger.exception("Failed to download telegram photo: %s", e)
+            raise
+
+    # Internal update handlers delegating directly to handle_incoming()
+    async def _on_start_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        from app.services.conversation import handle_incoming
+
+        chat_id = str(update.effective_chat.id)
+        reply = await handle_incoming(
+            channel="telegram",
+            chat_id=chat_id,
+            text="/start",
+            adapter=self,
+        )
+        if reply and reply.get("text"):
+            await self.send_text(chat_id=chat_id, text=reply["text"])
+
+    async def _on_help_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        from app.services.conversation import handle_incoming
+
+        chat_id = str(update.effective_chat.id)
+        reply = await handle_incoming(
+            channel="telegram",
+            chat_id=chat_id,
+            text="/help",
+            adapter=self,
+        )
+        if reply and reply.get("text"):
+            await self.send_text(chat_id=chat_id, text=reply["text"])
+
+    async def _on_link_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        from app.services.conversation import handle_incoming
+
+        chat_id = str(update.effective_chat.id)
+        raw_text = update.message.text if update.message else "/link"
+        reply = await handle_incoming(
+            channel="telegram",
+            chat_id=chat_id,
+            text=raw_text,
+            adapter=self,
+        )
+        if reply and reply.get("text"):
+            await self.send_text(chat_id=chat_id, text=reply["text"])
+
+    async def _on_text_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        from app.services.conversation import handle_incoming
+
+        if not update.message or not update.message.text:
+            return
+
+        chat_id = str(update.effective_chat.id)
+        reply = await handle_incoming(
+            channel="telegram",
+            chat_id=chat_id,
+            text=update.message.text,
+            adapter=self,
+        )
+        if reply and reply.get("text"):
+            await self.send_text(chat_id=chat_id, text=reply["text"])
+
+    async def _on_photo_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        from app.services.conversation import handle_incoming
+
+        if not update.message or not update.message.photo:
+            return
+
+        chat_id = str(update.effective_chat.id)
+        # Select the highest resolution photo version
+        highest_res_photo = update.message.photo[-1]
+        tg_file = await highest_res_photo.get_file()
+        photo_bytes = await tg_file.download_as_bytearray()
+
+        reply = await handle_incoming(
+            channel="telegram",
+            chat_id=chat_id,
+            photo=bytes(photo_bytes),
+            adapter=self,
+        )
+        if reply and reply.get("text"):
+            await self.send_text(chat_id=chat_id, text=reply["text"])
+
+    def run_polling(self) -> None:
+        """Start polling runner in the current process."""
+        if not self._app:
+            self._app = self.build_application()
+        logger.info("Starting Telegram bot polling...")
+        self._app.run_polling()

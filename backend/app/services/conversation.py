@@ -1,0 +1,561 @@
+"""Conversation service handling incoming messages across channels.
+
+Per PROJECT_SPEC.md:
+"All chat logic lives in services, never in a channel library.
+Channels implement one interface: send_text, send_photo, send_buttons, download_photo.
+Bookings and messages store channel and chat id."
+"""
+import asyncio
+import datetime
+import json
+import logging
+import os
+from typing import Any, Dict, List, Optional, Tuple, Union
+
+import cv2
+import numpy as np
+from sqlalchemy.orm import Session
+
+from app.agent.loop import run_turn
+from app.channels.base import ChannelAdapter
+from app.db import SessionLocal
+from app.models import (
+    Booking,
+    DamageReport,
+    Inspection,
+    InspectionPhoto,
+    Message,
+    Owner,
+    OwnerNotification,
+    Setting,
+    Vehicle,
+)
+from app.routers.settings import get_or_create_settings
+from app.services.bookings import (
+    REQUIRED_INSPECTION_ANGLES,
+    get_inspection_status,
+    move,
+    normalize_angle,
+)
+from app.services.owner_chat import link_owner_chat
+from app.vision.compare import compare_inspection
+
+logger = logging.getLogger(__name__)
+
+UPLOAD_ROOT = os.path.abspath("uploads")
+
+ANGLE_DISPLAY_NAMES = {
+    "front": "front of the vehicle",
+    "back": "back of the vehicle",
+    "left": "left side of the vehicle",
+    "right": "right side of the vehicle",
+    "closeup": "close-up of dashboard / odometer",
+}
+
+
+# --- Plain Functions for Direct Testing & Modularity ---
+
+def check_rate_limit(
+    channel: str,
+    chat_id: str,
+    limit_per_minute: int,
+    db: Session,
+    now: Optional[datetime.datetime] = None,
+) -> bool:
+    """
+    Check if a chat exceeds the rate limit per minute.
+    Returns True if allowed, False if rate limit is exceeded.
+    """
+    if limit_per_minute <= 0:
+        return True
+
+    current_time = now or datetime.datetime.utcnow()
+    window_start = current_time - datetime.timedelta(seconds=60)
+
+    count = (
+        db.query(Message)
+        .filter(
+            Message.channel == channel.strip().lower(),
+            Message.chat_id == str(chat_id).strip(),
+            Message.role == "user",
+            Message.created_at >= window_start,
+        )
+        .count()
+    )
+
+    return count < limit_per_minute
+
+
+def validate_photo_quality(
+    photo_data: Union[str, bytes],
+    min_dimension: int = 200,
+    min_variance: float = 15.0,
+) -> Tuple[bool, str]:
+    """
+    Validate photo resolution and sharpness (detects tiny or blurry images).
+    Returns (is_valid, message).
+    """
+    try:
+        if isinstance(photo_data, str):
+            if not os.path.exists(photo_data):
+                return False, "Photo file not found."
+            img = cv2.imread(photo_data)
+        else:
+            nparr = np.frombuffer(photo_data, np.uint8)
+            img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+
+        if img is None:
+            return False, "Unable to read image. Please send a valid photo (JPEG or PNG)."
+
+        height, width = img.shape[:2]
+        if width < min_dimension or height < min_dimension:
+            return False, f"Photo is too small ({width}x{height} pixels). Please send a clear, full-size photo."
+
+        # Compute blur variance using Laplacian operator
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        variance = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+
+        if variance < min_variance:
+            return False, "The photo is too blurry or out of focus. Please retake a clear, steady photo in good lighting."
+
+        return True, "Photo quality OK."
+    except Exception as e:
+        logger.exception("Error during photo quality check: %s", e)
+        return False, f"Error verifying photo quality: {str(e)}"
+
+
+def get_active_inspection_target(
+    db: Session,
+    channel: str,
+    chat_id: str,
+) -> Optional[Tuple[Booking, str]]:
+    """
+    Find customer's active booking requiring inspection photos.
+    Returns (Booking, 'pickup') or (Booking, 'return') or None.
+    Priority:
+    1. Booking with status 'confirmed' -> pickup inspection
+    2. Booking with status 'picked_up' -> return inspection
+    """
+    channel_clean = channel.strip().lower()
+    chat_id_clean = str(chat_id).strip()
+
+    # 1. Pickup inspection (status = confirmed)
+    pickup_booking = (
+        db.query(Booking)
+        .filter(
+            Booking.customer_channel == channel_clean,
+            Booking.customer_chat_id == chat_id_clean,
+            Booking.status == "confirmed",
+        )
+        .order_by(Booking.id.desc())
+        .first()
+    )
+    if pickup_booking:
+        return pickup_booking, "pickup"
+
+    # 2. Return inspection (status = picked_up)
+    return_booking = (
+        db.query(Booking)
+        .filter(
+            Booking.customer_channel == channel_clean,
+            Booking.customer_chat_id == chat_id_clean,
+            Booking.status == "picked_up",
+        )
+        .order_by(Booking.id.desc())
+        .first()
+    )
+    if return_booking:
+        return return_booking, "return"
+
+    return None
+
+
+def get_next_expected_angle(
+    db: Session,
+    booking_id: int,
+    kind: str,
+) -> Optional[str]:
+    """
+    Get the next missing angle in REQUIRED_INSPECTION_ANGLES for the specified kind.
+    Returns None if all 5 angles have been uploaded.
+    """
+    status_data = get_inspection_status(db, booking_id)
+    missing = status_data[kind]["missing"]
+    return missing[0] if missing else None
+
+
+def save_inspection_photo_step(
+    db: Session,
+    booking: Booking,
+    kind: str,
+    angle: str,
+    photo_data: Union[str, bytes],
+    upload_root: Optional[str] = None,
+) -> Tuple[InspectionPhoto, int, Optional[str]]:
+    """
+    Save an inspection photo file and update database record.
+    Returns (photo_record, total_uploaded_for_kind, next_expected_angle).
+    """
+    root = upload_root or UPLOAD_ROOT
+    kind_clean = kind.strip().lower()
+    angle_clean = normalize_angle(angle)
+
+    dest_dir = os.path.join(root, str(booking.id), kind_clean)
+    os.makedirs(dest_dir, exist_ok=True)
+    dest_path = os.path.join(dest_dir, f"{angle_clean}.jpg")
+
+    # Write file to disk
+    if isinstance(photo_data, str) and os.path.exists(photo_data):
+        with open(photo_data, "rb") as src, open(dest_path, "wb") as dst:
+            dst.write(src.read())
+    elif isinstance(photo_data, bytes):
+        with open(dest_path, "wb") as dst:
+            dst.write(photo_data)
+    else:
+        raise ValueError("Invalid photo data provided.")
+
+    # Get or create Inspection record
+    inspection = (
+        db.query(Inspection)
+        .filter(Inspection.booking_id == booking.id, Inspection.kind == kind_clean)
+        .first()
+    )
+    if not inspection:
+        inspection = Inspection(
+            booking_id=booking.id,
+            kind=kind_clean,
+            created_at=datetime.datetime.utcnow(),
+        )
+        db.add(inspection)
+        db.commit()
+        db.refresh(inspection)
+
+    # Add or update InspectionPhoto record
+    existing_photo = (
+        db.query(InspectionPhoto)
+        .filter(
+            InspectionPhoto.inspection_id == inspection.id,
+            InspectionPhoto.angle == angle_clean,
+        )
+        .first()
+    )
+    if existing_photo:
+        existing_photo.file_path = dest_path
+        existing_photo.taken_at = datetime.datetime.utcnow()
+        photo_record = existing_photo
+    else:
+        photo_record = InspectionPhoto(
+            inspection_id=inspection.id,
+            angle=angle_clean,
+            file_path=dest_path,
+            taken_at=datetime.datetime.utcnow(),
+        )
+        db.add(photo_record)
+
+    db.commit()
+    db.refresh(photo_record)
+
+    # Determine progress
+    status_data = get_inspection_status(db, booking.id)
+    uploaded_count = len(status_data[kind_clean]["uploaded"])
+    missing_angles = status_data[kind_clean]["missing"]
+    next_angle = missing_angles[0] if missing_angles else None
+
+    return photo_record, uploaded_count, next_angle
+
+
+def format_owner_notification(kind: str, payload: Dict[str, Any]) -> str:
+    """Format human-friendly text for owner notifications."""
+    if kind == "escalation":
+        channel = payload.get("channel", "chat")
+        chat_id = payload.get("chat_id", "unknown")
+        reason = payload.get("reason", "Customer inquiry")
+        reply = payload.get("suggested_reply", "")
+        return (
+            f"🚨 [Customer Escalation]\n"
+            f"Channel: {channel} (Chat: {chat_id})\n"
+            f"Reason: {reason}\n"
+            f"Suggested Reply: {reply}"
+        )
+    elif kind == "damage_finding":
+        bid = payload.get("booking_id")
+        new_dam = payload.get("new_damage", False)
+        conf = payload.get("confidence", 0.0)
+        token = payload.get("report_token", "")
+        return (
+            f"🔍 [Damage Review Required]\n"
+            f"Booking #{bid} has been returned.\n"
+            f"New Damage Detected: {'YES' if new_dam else 'No'}\n"
+            f"Confidence: {int(conf * 100)}%\n"
+            f"Report Token: {token}"
+        )
+    elif kind == "pickup_completed":
+        bid = payload.get("booking_id")
+        return f"🛵 [Vehicle Picked Up]\nBooking #{bid} pickup inspection complete. Vehicle is on the road!"
+    elif kind == "booking_created":
+        bid = payload.get("booking_id")
+        name = payload.get("customer_name", "Customer")
+        return f"📋 [New Quoted Booking]\nBooking #{bid} for {name} has been created."
+    else:
+        return f"🔔 [{kind.upper()}]\n{json.dumps(payload, indent=2)}"
+
+
+def notify_owner(
+    db: Session,
+    kind: str,
+    payload: Dict[str, Any],
+    adapter: Optional[ChannelAdapter] = None,
+) -> OwnerNotification:
+    """
+    Send owner notification. Reads owner.telegram_chat_id strictly from database, never from .env.
+    If no owner chat is linked, stores as OwnerNotification with delivered=False.
+    """
+    owner = db.query(Owner).first()
+    owner_chat_id = owner.telegram_chat_id if owner else None
+
+    delivered = False
+    if owner_chat_id and adapter is not None:
+        try:
+            text = format_owner_notification(kind, payload)
+            coro = adapter.send_text(chat_id=str(owner_chat_id), text=text)
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(coro)
+                delivered = True
+            except RuntimeError:
+                delivered = asyncio.run(coro)
+        except Exception as e:
+            logger.warning("Failed to deliver notification to owner chat %s: %s", owner_chat_id, e)
+            delivered = False
+
+    notif = OwnerNotification(
+        kind=kind,
+        payload_json=json.dumps(payload),
+        delivered=delivered,
+    )
+    db.add(notif)
+    db.commit()
+    db.refresh(notif)
+    return notif
+
+
+# --- Central Incoming Handler ---
+
+async def handle_incoming(
+    channel: str,
+    chat_id: str,
+    text: Optional[str] = None,
+    photo: Optional[Union[str, bytes]] = None,
+    adapter: Optional[ChannelAdapter] = None,
+    db: Optional[Session] = None,
+) -> Dict[str, Any]:
+    """
+    Central router for all incoming customer interactions.
+    Handles rate limiting, commands, LLM text turns, and 5-angle inspection photo flows.
+    """
+    session = db or SessionLocal()
+    close_session = db is None
+
+    try:
+        channel_clean = channel.strip().lower()
+        chat_id_clean = str(chat_id).strip()
+
+        # 1. Enforce rate limit per chat
+        shop_settings = get_or_create_settings(session)
+        rate_limit = shop_settings.rate_limit_per_minute
+
+        if not check_rate_limit(channel_clean, chat_id_clean, rate_limit, session):
+            limit_msg = "You are sending messages too quickly. Please wait a moment before trying again."
+            return {"type": "rate_limited", "text": limit_msg}
+
+        # 2. Command handling
+        if text:
+            cleaned_text = text.strip()
+            if cleaned_text.startswith("/start"):
+                welcome_msg = (
+                    "Namaste! Welcome to RentSaathi - your friendly two-wheeler rental assistant in Goa. 🛵🌴\n\n"
+                    "How can I help you today? You can ask to book a scooter or bike, check prices, "
+                    "or link your shop owner account using /link <code>."
+                )
+                return {"type": "command", "text": welcome_msg}
+
+            elif cleaned_text.startswith("/help"):
+                help_msg = (
+                    "RentSaathi Assistant Help:\n\n"
+                    "• Bookings: Ask in English, Hindi, or Hinglish (e.g., 'scooter chahiye 3 din ke liye')\n"
+                    "• Inspections: Send vehicle photos when prompted during pickup and return\n"
+                    "• /link <code>: Link your Telegram account as shop owner using the dashboard code\n"
+                    "• /start: Welcome message\n"
+                    "• /help: Show this guide"
+                )
+                return {"type": "command", "text": help_msg}
+
+            elif cleaned_text.startswith("/link"):
+                parts = cleaned_text.split()
+                if len(parts) < 2:
+                    return {
+                        "type": "command",
+                        "text": "Please provide your 6-character link code from the dashboard: /link <code>",
+                    }
+                code = parts[1].strip()
+                try:
+                    link_owner_chat(code=code, channel=channel_clean, chat_id=chat_id_clean, db=session)
+                    link_success_msg = (
+                        "Owner account linked successfully! You will now receive booking alerts, "
+                        "customer escalations, and damage reports directly in this chat."
+                    )
+                    return {"type": "command", "text": link_success_msg}
+                except ValueError as ve:
+                    return {"type": "command", "text": f"Linking failed: {str(ve)}"}
+
+        # 3. Photo message handling
+        if photo is not None:
+            # Check photo quality (resolution & blur)
+            is_valid, quality_msg = validate_photo_quality(photo)
+            if not is_valid:
+                return {"type": "photo_rejected", "text": quality_msg}
+
+            # Locate active booking & inspection kind
+            target = get_active_inspection_target(session, channel_clean, chat_id_clean)
+            if not target:
+                no_target_msg = (
+                    "I received your photo, but you don't currently have an active pickup or return inspection. "
+                    "If you'd like to book a vehicle or need assistance, just send me a message!"
+                )
+                return {"type": "photo_ignored", "text": no_target_msg}
+
+            booking, kind = target
+            next_angle = get_next_expected_angle(session, booking.id, kind)
+            if not next_angle:
+                return {
+                    "type": "photo_ignored",
+                    "text": f"All photos for {kind} inspection have already been recorded.",
+                }
+
+            # Save the photo as the next expected angle
+            _, uploaded_count, following_angle = save_inspection_photo_step(
+                db=session,
+                booking=booking,
+                kind=kind,
+                angle=next_angle,
+                photo_data=photo,
+            )
+
+            # If not yet complete, prompt for the following angle
+            if following_angle is not None:
+                next_desc = ANGLE_DISPLAY_NAMES.get(following_angle, following_angle)
+                step_msg = (
+                    f"Photo {uploaded_count} of 5 ({ANGLE_DISPLAY_NAMES.get(next_angle, next_angle)}) received! "
+                    f"Please send Photo {uploaded_count + 1} of 5: {next_desc}."
+                )
+                return {
+                    "type": "inspection_step",
+                    "text": step_msg,
+                    "kind": kind,
+                    "uploaded_count": uploaded_count,
+                    "next_angle": following_angle,
+                }
+
+            # On the 5th photo: finalise
+            if kind == "pickup":
+                move(booking, "picked_up", db=session)
+                session.commit()
+                notify_owner(
+                    db=session,
+                    kind="pickup_completed",
+                    payload={"booking_id": booking.id},
+                    adapter=adapter,
+                )
+                pickup_done_msg = (
+                    "Pickup inspection complete! All 5 photos recorded. Your rental has started. "
+                    "Enjoy your ride in Goa and ride safely! When returning the vehicle, send your return photos here."
+                )
+                return {
+                    "type": "inspection_completed",
+                    "kind": "pickup",
+                    "status": "picked_up",
+                    "text": pickup_done_msg,
+                }
+
+            elif kind == "return":
+                move(booking, "returned", db=session)
+                session.commit()
+
+                # Call comparison pipeline
+                pairs = []
+                for a in REQUIRED_INSPECTION_ANGLES:
+                    p_path = os.path.join(UPLOAD_ROOT, str(booking.id), "pickup", f"{a}.jpg")
+                    r_path = os.path.join(UPLOAD_ROOT, str(booking.id), "return", f"{a}.jpg")
+                    pairs.append((a, p_path, r_path))
+
+                report_dir = os.path.join(UPLOAD_ROOT, str(booking.id), "report")
+                os.makedirs(report_dir, exist_ok=True)
+                compare_res = compare_inspection(pairs, highlight_out_dir=report_dir)
+
+                # Check if retake required by LLM referee
+                retake_angles = [
+                    a["angle"]
+                    for a in compare_res.get("angles", [])
+                    if not a.get("photo_quality_ok", True)
+                ]
+                if retake_angles:
+                    retake_list = ", ".join(retake_angles)
+                    retake_msg = f"Our referee requires clearer photos for: {retake_list}. Please re-send these angles."
+                    return {
+                        "type": "retake_required",
+                        "retake_angles": retake_angles,
+                        "text": retake_msg,
+                    }
+
+                # Record damage report and transition to under_review
+                report = DamageReport(
+                    booking_id=booking.id,
+                    findings_json=json.dumps(compare_res.get("angles", [])),
+                    confidence=compare_res.get("overall_confidence", 0.0),
+                    owner_decision="pending",
+                    damage_charge=0.0,
+                )
+                session.add(report)
+                move(booking, "under_review", db=session)
+                session.commit()
+
+                # Notify owner of damage referee findings
+                notify_owner(
+                    db=session,
+                    kind="damage_finding",
+                    payload={
+                        "booking_id": booking.id,
+                        "new_damage": compare_res.get("overall_new_damage", False),
+                        "confidence": compare_res.get("overall_confidence", 0.0),
+                        "report_token": booking.report_token,
+                    },
+                    adapter=adapter,
+                )
+
+                return_done_msg = (
+                    "Return inspection complete! All 5 photos received. Our AI referee has analyzed the vehicle "
+                    "and submitted the review to the shop owner. We will confirm your rental closure shortly. "
+                    "Thank you for choosing RentSaathi!"
+                )
+                return {
+                    "type": "inspection_completed",
+                    "kind": "return",
+                    "status": "under_review",
+                    "text": return_done_msg,
+                }
+
+        # 4. Standard text conversation turn (LLM agent with tools)
+        if text:
+            reply_text = run_turn(
+                channel=channel_clean,
+                chat_id=chat_id_clean,
+                user_text=text.strip(),
+                db=session,
+            )
+            return {"type": "agent_turn", "text": reply_text}
+
+        return {"type": "empty", "text": ""}
+
+    finally:
+        if close_session:
+            session.close()

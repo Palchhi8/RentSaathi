@@ -36,10 +36,13 @@ def generate_link_code(db: Session) -> str:
 
 
 def link_owner_chat(
-    arg1: Union[Session, str],
+    arg1: Optional[Union[Session, str]] = None,
     arg2: Optional[str] = None,
     arg3: Optional[str] = None,
     arg4: Optional[Union[str, int]] = None,
+    code: Optional[str] = None,
+    channel: Optional[str] = None,
+    chat_id: Optional[Union[str, int]] = None,
     db: Optional[Session] = None,
 ) -> bool:
     """
@@ -47,19 +50,25 @@ def link_owner_chat(
     Supports both signatures:
     - link_owner_chat(code, channel, chat_id, db=None)
     - link_owner_chat(db, code, channel, chat_id)
+    - link_owner_chat(code=code, channel=channel, chat_id=chat_id, db=db)
     """
     if isinstance(arg1, Session):
         session = arg1
-        code = str(arg2)
-        channel = str(arg3)
-        chat_id = str(arg4)
+        resolved_code = str(arg2)
+        resolved_channel = str(arg3)
+        resolved_chat_id = str(arg4)
+    elif arg1 is not None:
+        session = db or SessionLocal()
+        resolved_code = str(arg1)
+        resolved_channel = str(arg2) if arg2 is not None else str(channel or "")
+        resolved_chat_id = str(arg3) if arg3 is not None else str(chat_id or "")
     else:
         session = db or SessionLocal()
-        code = str(arg1)
-        channel = str(arg2)
-        chat_id = str(arg3)
+        resolved_code = str(code or "")
+        resolved_channel = str(channel or "")
+        resolved_chat_id = str(chat_id or "")
 
-    code_clean = code.strip().upper()
+    code_clean = resolved_code.strip().upper()
     hashed = _hash_code(code_clean)
 
     now = datetime.datetime.utcnow()
@@ -84,7 +93,7 @@ def link_owner_chat(
 
     # Mark as used and update owner chat ID
     link_record.used = True
-    owner.telegram_chat_id = str(chat_id)
+    owner.telegram_chat_id = str(resolved_chat_id)
     session.commit()
     session.refresh(owner)
     return True

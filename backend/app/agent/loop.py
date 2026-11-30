@@ -132,10 +132,11 @@ def _call_llm_turn(messages: List[Dict[str, Any]], tools: List[Dict[str, Any]]) 
         # Booking flow trigger: scooter/bike rental
         if any(w in last_user for w in ("scooter", "bike", "din", "rent", "book")):
             tool_results = [m["content"] for m in messages if "[Tool Result:" in m.get("content", "")]
-            # Check how far in the chain we are
-            has_avail = any("check_availability" in m.get("content", "") for m in messages)
-            has_booking = any("create_booking" in m.get("content", "") for m in messages)
-            has_payment = any("create_payment_link" in m.get("content", "") for m in messages)
+            tool_calls_made = [m["content"] for m in messages if "[Tool Call:" in m.get("content", "")]
+            # Check how far in the chain we are based on tool calls actually executed
+            has_avail = any("check_availability" in c for c in tool_calls_made)
+            has_booking = any("create_booking" in c for c in tool_calls_made)
+            has_payment = any("create_payment_link" in c for c in tool_calls_made)
 
             today = datetime.date.today()
             start_str = str(today + datetime.timedelta(days=1))
