@@ -4,10 +4,10 @@ Every status change goes through move(booking, new_status).
 Nothing else sets booking.status.
 """
 import datetime
-from typing import Dict, List, Set, Union
+from typing import Dict, List, Optional, Set, Union
 from sqlalchemy.orm import Session
 
-from app.models import Booking, Vehicle
+from app.models import Booking, Inspection, InspectionPhoto, Vehicle
 
 
 # Single source of truth for allowed booking transitions
@@ -31,16 +31,53 @@ BLOCKING_STATUSES: Set[str] = {
     "returned",
 }
 
+# Required 5-angle inspection photos
+REQUIRED_INSPECTION_ANGLES: List[str] = ["front", "back", "left", "right", "closeup"]
+
 
 class IllegalStatusTransitionError(ValueError):
     """Raised when an illegal booking status transition is attempted."""
     pass
 
 
-def move(booking: Booking, new_status: str) -> Booking:
+def normalize_angle(angle: str) -> str:
+    """Normalize angle string (e.g. 'close-up' -> 'closeup')."""
+    cleaned = angle.strip().lower()
+    if cleaned in ("close-up", "close_up"):
+        return "closeup"
+    return cleaned
+
+
+def get_inspection_status(db: Session, booking_id: int) -> Dict[str, dict]:
+    """Retrieve completion and missing angle status for pickup and return inspections."""
+    status_report = {}
+    for kind in ("pickup", "return"):
+        inspection = (
+            db.query(Inspection)
+            .filter(Inspection.booking_id == booking_id, Inspection.kind == kind)
+            .first()
+        )
+        uploaded_angles = set()
+        if inspection:
+            uploaded_angles = {normalize_angle(p.angle) for p in inspection.photos}
+        
+        missing = [a for a in REQUIRED_INSPECTION_ANGLES if a not in uploaded_angles]
+        status_report[kind] = {
+            "complete": len(missing) == 0,
+            "uploaded": sorted(list(uploaded_angles)),
+            "missing": missing,
+        }
+    return status_report
+
+
+def move(booking: Booking, new_status: str, db: Optional[Session] = None) -> Booking:
     """
     Enforce single source of truth for booking status transitions.
     Raises IllegalStatusTransitionError on any illegal transition.
+    
+    Service layer enforcement:
+    - Moving to picked_up requires all 5 pickup inspection photos.
+    - Moving to returned requires all 5 return inspection photos.
     """
     current_status = getattr(booking, "status", None)
     if current_status not in ALLOWED_TRANSITIONS:
@@ -55,6 +92,21 @@ def move(booking: Booking, new_status: str) -> Booking:
             f"Cannot move booking #{getattr(booking, 'id', None)} from '{current_status}' to '{new_status}'. "
             f"Allowed transitions from '{current_status}': {allowed_list}"
         )
+
+    # Service layer photo enforcement when db session is available
+    if db is not None and getattr(booking, "id", None) is not None:
+        if new_status == "picked_up":
+            insp_status = get_inspection_status(db, booking.id)
+            if not insp_status["pickup"]["complete"]:
+                raise IllegalStatusTransitionError(
+                    f"Cannot move booking #{booking.id} to 'picked_up': missing pickup photos: {insp_status['pickup']['missing']}"
+                )
+        elif new_status == "returned":
+            insp_status = get_inspection_status(db, booking.id)
+            if not insp_status["return"]["complete"]:
+                raise IllegalStatusTransitionError(
+                    f"Cannot move booking #{booking.id} to 'returned': missing return photos: {insp_status['return']['missing']}"
+                )
 
     booking.status = new_status
     return booking
