@@ -45,3 +45,8 @@ htmlcov/
 # Local uploads & samples output
 uploads/
 backend/uploads/
+
+# Local database files
+*.db
+*.sqlite
+*.sqlite3
