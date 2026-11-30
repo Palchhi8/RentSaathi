@@ -6,8 +6,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from app.db import get_db
-from app.dependencies import verify_bot_key
-from app.models import Booking, Vehicle
+from app.dependencies import get_current_owner, verify_bot_key
+from app.models import Booking, Owner, Vehicle
 from app.routers.settings import get_or_create_settings
 from app.schemas.bookings import (
     AvailabilityResponse,
@@ -61,6 +61,7 @@ def check_availability(
 def create_booking(
     payload: BookingCreate,
     db: Session = Depends(get_db),
+    _bot: bool = Depends(verify_bot_key),
 ):
     """
     Create a new booking.
@@ -121,8 +122,9 @@ def create_booking(
 def list_bookings(
     status_filter: Optional[str] = Query(None, alias="status"),
     db: Session = Depends(get_db),
+    _owner: Owner = Depends(get_current_owner),
 ):
-    """List bookings, optionally filtered by status."""
+    """List bookings, optionally filtered by status (owner only)."""
     query = db.query(Booking)
     if status_filter:
         query = query.filter(Booking.status == status_filter.strip().lower())
@@ -133,8 +135,9 @@ def list_bookings(
 def get_booking(
     booking_id: int,
     db: Session = Depends(get_db),
+    _owner: Owner = Depends(get_current_owner),
 ):
-    """Retrieve booking by ID."""
+    """Retrieve booking by ID (owner only)."""
     booking = db.query(Booking).filter(Booking.id == booking_id).first()
     if not booking:
         raise HTTPException(
@@ -148,8 +151,9 @@ def get_booking(
 def cancel_booking(
     booking_id: int,
     db: Session = Depends(get_db),
+    _owner: Owner = Depends(get_current_owner),
 ):
-    """Cancel a booking via move()."""
+    """Cancel a booking via move() (owner only)."""
     booking = db.query(Booking).filter(Booking.id == booking_id).first()
     if not booking:
         raise HTTPException(

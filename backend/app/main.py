@@ -4,7 +4,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.db import init_db
-from app.routers import bookings, settings, vehicles
+from app.routers import auth, bookings, owner, public, settings, vehicles
 
 
 @asynccontextmanager
@@ -31,6 +31,9 @@ app.add_middleware(
 )
 
 # Include routers
+app.include_router(auth.router)
+app.include_router(owner.router)
+app.include_router(public.router)
 app.include_router(settings.router)
 app.include_router(vehicles.router)
 app.include_router(bookings.router)
