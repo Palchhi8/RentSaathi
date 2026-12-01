@@ -82,7 +82,7 @@ def _call_gemini_vision(before_path: str, after_path: str, angle: str, prompt: s
         from google.genai import types
         client = genai.Client(
             api_key=settings.llm_api_key,
-            http_options=types.HttpOptions(timeout=20000),
+            http_options=types.HttpOptions(timeout=20000, api_version="v1beta"),
         )
         img_before = Image.open(before_path)
         img_after = Image.open(after_path)

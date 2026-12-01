@@ -222,7 +222,7 @@ def _call_llm_turn(messages: List[Dict[str, Any]], tools: List[Dict[str, Any]]) 
 
         client = genai.Client(
             api_key=settings.llm_api_key,
-            http_options=types.HttpOptions(timeout=20000),
+            http_options=types.HttpOptions(timeout=20000, api_version="v1beta"),
         )
 
         # Convert tool definitions to Gemini types
