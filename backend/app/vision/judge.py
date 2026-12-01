@@ -6,6 +6,7 @@ import re
 from typing import Any, Dict, Optional
 from PIL import Image
 from app.config import settings
+from app.llm_client import LLMCallExhaustedError, generate_content_with_resilience
 
 logger = logging.getLogger(__name__)
 
@@ -76,14 +77,8 @@ def _call_gemini_vision(before_path: str, after_path: str, angle: str, prompt: s
     if not os.path.exists(before_path) or not os.path.exists(after_path):
         raise FileNotFoundError(f"Missing inspection photo file for angle={angle}")
 
-    # Attempt using google-genai (new SDK)
+    # Attempt using shared resilient google-genai helper
     try:
-        from google import genai
-        from google.genai import types
-        client = genai.Client(
-            api_key=settings.llm_api_key,
-            http_options=types.HttpOptions(timeout=20000, api_version="v1beta"),
-        )
         img_before = Image.open(before_path)
         img_after = Image.open(after_path)
         contents = [
@@ -94,23 +89,7 @@ def _call_gemini_vision(before_path: str, after_path: str, angle: str, prompt: s
             "Image 2 (Return / After):",
             img_after,
         ]
-        primary_model = settings.llm_model or "gemini-2.5-flash"
-        try:
-            response = client.models.generate_content(
-                model=primary_model,
-                contents=contents,
-            )
-        except Exception as primary_err:
-            err_lower = str(primary_err).lower()
-            transient_tokens = ("503", "504", "429", "unavailable", "deadline_exceeded", "resource_exhausted", "timeout", "timed out")
-            if any(tok in err_lower for tok in transient_tokens) and primary_model != "gemini-2.5-flash-lite":
-                logger.warning("Vision model %s hit transient error (%s); retrying with gemini-2.5-flash-lite", primary_model, str(primary_err)[:120])
-                response = client.models.generate_content(
-                    model="gemini-2.5-flash-lite",
-                    contents=contents,
-                )
-            else:
-                raise
+        response = generate_content_with_resilience(contents=contents)
         return response.text or ""
     except ImportError:
         # Fallback to google-generativeai
@@ -157,12 +136,23 @@ def judge_pair(before_path: str, after_path: str, angle: str) -> Dict[str, Any]:
             "confidence": 0.0,
             "photo_quality_ok": False,
         }
+    except LLMCallExhaustedError as exc:
+        logger.error("Vision LLM exhausted retries for angle=%s (retry_count=%d): %s", angle, exc.retry_count, str(exc))
+        return {
+            "new_damage": False,
+            "description": f"Vision LLM call failed after {exc.retry_count} retries: {str(exc)[:180]}",
+            "location": "",
+            "confidence": 0.0,
+            "photo_quality_ok": False,
+            "llm_error": True,
+            "retry_count": exc.retry_count,
+        }
     except Exception as e:
         had_provider_error = True
         logger.warning("Vision LLM call failed for angle=%s: %s", angle, str(e))
         raw_response = f"LLM call exception: {str(e)}"
 
-    # Retry once on bad JSON or failure
+    # Retry once on bad JSON or non-exhausted exception
     retry_prompt = (
         f"{REFEREE_PROMPT}\n"
         "IMPORTANT: Your previous response was not valid JSON. "
@@ -174,6 +164,17 @@ def judge_pair(before_path: str, after_path: str, angle: str) -> Dict[str, Any]:
         if parsed is not None:
             return parsed
         had_provider_error = False
+    except LLMCallExhaustedError as exc:
+        logger.error("Vision LLM retry exhausted for angle=%s (retry_count=%d): %s", angle, exc.retry_count, str(exc))
+        return {
+            "new_damage": False,
+            "description": f"Vision LLM retry failed after {exc.retry_count} retries: {str(exc)[:180]}",
+            "location": "",
+            "confidence": 0.0,
+            "photo_quality_ok": False,
+            "llm_error": True,
+            "retry_count": exc.retry_count,
+        }
     except Exception as e:
         had_provider_error = True
         logger.error("Vision LLM retry failed for angle=%s: %s", angle, str(e))

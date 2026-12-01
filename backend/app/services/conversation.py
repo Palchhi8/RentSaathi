@@ -614,7 +614,8 @@ async def handle_incoming(
 
                     # Handle vision LLM provider errors or timeouts gracefully
                     if any(a.get("llm_error") for a in compare_res.get("angles", [])):
-                        logger.error("Vision LLM provider error/timeout during return comparison")
+                        total_retries = max((a.get("retry_count", 0) for a in compare_res.get("angles", []) if a.get("llm_error")), default=0)
+                        logger.error("Vision LLM provider error/timeout during return comparison (retry_count=%d)", total_retries)
                         notify_owner(
                             db=session,
                             kind="llm_error",
@@ -622,6 +623,7 @@ async def handle_incoming(
                                 "booking_id": booking.id,
                                 "channel": channel_clean,
                                 "chat_id": chat_id_clean,
+                                "retry_count": total_retries,
                                 "error": "Vision LLM provider error or timeout during return inspection",
                             },
                             adapter=adapter,

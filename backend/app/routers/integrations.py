@@ -125,10 +125,8 @@ def test_llm_integration(
         }
 
     try:
-        from google import genai
-        client = genai.Client(api_key=settings.llm_api_key)
-        response = client.models.generate_content(
-            model=settings.llm_model,
+        from app.llm_client import generate_content_with_resilience
+        response = generate_content_with_resilience(
             contents="Say 'RentSaathi AI is online' and nothing else.",
         )
         text = response.text.strip() if response.text else "No response text"

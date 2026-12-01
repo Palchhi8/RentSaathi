@@ -8,6 +8,7 @@ class Settings(BaseSettings):
     llm_api_key: str = Field(default="")
     gemini_api_key: Optional[str] = Field(default=None)
     llm_model: str = Field(default="gemini-2.5-flash")
+    llm_fallback_model: str = Field(default="")
     jwt_secret: str = Field(default="rentsaathi_jwt_secret_dev_key_change_in_prod")
     bot_api_key: str = Field(default="")
     telegram_bot_token: str = Field(default="")
@@ -28,6 +29,8 @@ class Settings(BaseSettings):
             env_key = os.getenv("LLM_API_KEY") or os.getenv("GEMINI_API_KEY") or self.gemini_api_key
             if env_key:
                 self.llm_api_key = env_key
+        if not self.llm_fallback_model:
+            self.llm_fallback_model = os.getenv("LLM_FALLBACK_MODEL", "")
         if not self.jwt_secret:
             self.jwt_secret = os.getenv("JWT_SECRET", "rentsaathi_jwt_secret_dev_key_change_in_prod")
         if not self.bot_api_key:

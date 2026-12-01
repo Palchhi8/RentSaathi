@@ -67,6 +67,8 @@ def compare_inspection(
         }
         if judge_res.get("llm_error"):
             angle_entry["llm_error"] = True
+            if "retry_count" in judge_res:
+                angle_entry["retry_count"] = judge_res["retry_count"]
         angles_result.append(angle_entry)
 
     overall_new_damage = any(a["new_damage"] for a in angles_result)

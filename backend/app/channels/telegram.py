@@ -4,6 +4,8 @@ Per PROJECT_SPEC.md:
 "Channels: Telegram (python-telegram-bot, polling) behind a channel adapter interface so WhatsApp can be added."
 "The Telegram code only translates between Telegram and handle_incoming."
 """
+import asyncio
+import contextlib
 import io
 import logging
 import os
@@ -14,6 +16,7 @@ from telegram import (
     InlineKeyboardMarkup,
     Update,
 )
+from telegram.constants import ChatAction
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -78,6 +81,35 @@ class TelegramAdapter(ChannelAdapter):
         except Exception as e:
             logger.exception("Failed to send telegram text to chat %s: %s", chat_id, e)
             return False
+
+    async def send_typing(self, chat_id: str) -> None:
+        """Send Telegram 'typing...' chat action."""
+        try:
+            await self.bot.send_chat_action(chat_id=int(chat_id), action=ChatAction.TYPING)
+        except Exception:
+            pass
+
+    @contextlib.asynccontextmanager
+    async def _typing_indicator(self, chat_id: str):
+        """Continuously refresh 'typing...' indicator while async work is in progress."""
+        stop_event = asyncio.Event()
+        await self.send_typing(chat_id)
+
+        async def _pulse() -> None:
+            while not stop_event.is_set():
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=4.0)
+                except asyncio.TimeoutError:
+                    await self.send_typing(chat_id)
+
+        task = asyncio.create_task(_pulse())
+        try:
+            yield
+        finally:
+            stop_event.set()
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
 
     async def send_photo(
         self,
@@ -232,12 +264,13 @@ class TelegramAdapter(ChannelAdapter):
             return
 
         chat_id = str(update.effective_chat.id)
-        reply = await handle_incoming(
-            channel="telegram",
-            chat_id=chat_id,
-            text=update.message.text,
-            adapter=self,
-        )
+        async with self._typing_indicator(chat_id):
+            reply = await handle_incoming(
+                channel="telegram",
+                chat_id=chat_id,
+                text=update.message.text,
+                adapter=self,
+            )
         if reply and reply.get("text"):
             await self.send_text(chat_id=chat_id, text=reply["text"])
 
@@ -248,17 +281,18 @@ class TelegramAdapter(ChannelAdapter):
             return
 
         chat_id = str(update.effective_chat.id)
-        # Select the highest resolution photo version
-        highest_res_photo = update.message.photo[-1]
-        tg_file = await highest_res_photo.get_file()
-        photo_bytes = await tg_file.download_as_bytearray()
+        async with self._typing_indicator(chat_id):
+            # Select the highest resolution photo version
+            highest_res_photo = update.message.photo[-1]
+            tg_file = await highest_res_photo.get_file()
+            photo_bytes = await tg_file.download_as_bytearray()
 
-        reply = await handle_incoming(
-            channel="telegram",
-            chat_id=chat_id,
-            photo=bytes(photo_bytes),
-            adapter=self,
-        )
+            reply = await handle_incoming(
+                channel="telegram",
+                chat_id=chat_id,
+                photo=bytes(photo_bytes),
+                adapter=self,
+            )
         if reply and reply.get("text"):
             await self.send_text(chat_id=chat_id, text=reply["text"])
 

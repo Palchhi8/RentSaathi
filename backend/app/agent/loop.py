@@ -16,8 +16,9 @@ from app.agent.tools import (
 )
 from app.config import settings
 from app.db import SessionLocal
+from app.llm_client import LLMCallExhaustedError, generate_content_with_resilience
 from app.logging_config import booking_log_context
-from app.models import DailyLLMUsage, Message, Setting
+from app.models import DailyLLMUsage, Message, Setting, ToolExecution
 from app.routers.settings import get_or_create_settings
 
 logger = logging.getLogger(__name__)
@@ -39,11 +40,13 @@ class LLMTurnResponse:
         tool_calls: Optional[List[ToolCallResult]] = None,
         is_error: bool = False,
         error_detail: Optional[str] = None,
+        retry_count: int = 0,
     ):
         self.text = text
         self.tool_calls = tool_calls or []
         self.is_error = is_error
         self.error_detail = error_detail
+        self.retry_count = retry_count
 
 
 def _get_daily_usage(db: Session) -> DailyLLMUsage:
@@ -217,13 +220,7 @@ def _call_llm_turn(messages: List[Dict[str, Any]], tools: List[Dict[str, Any]]) 
         )
 
     try:
-        from google import genai
         from google.genai import types
-
-        client = genai.Client(
-            api_key=settings.llm_api_key,
-            http_options=types.HttpOptions(timeout=20000, api_version="v1beta"),
-        )
 
         # Convert tool definitions to Gemini types
         function_declarations = []
@@ -264,25 +261,10 @@ def _call_llm_turn(messages: List[Dict[str, Any]], tools: List[Dict[str, Any]]) 
             temperature=0.2,
         )
 
-        primary_model = settings.llm_model or "gemini-2.5-flash"
-        try:
-            response = client.models.generate_content(
-                model=primary_model,
-                contents=gemini_contents,
-                config=config,
-            )
-        except Exception as primary_err:
-            err_lower = str(primary_err).lower()
-            transient_tokens = ("503", "504", "429", "unavailable", "deadline_exceeded", "resource_exhausted", "timeout", "timed out")
-            if any(tok in err_lower for tok in transient_tokens) and primary_model != "gemini-2.5-flash-lite":
-                logger.warning("Primary model %s hit transient error (%s); retrying with gemini-2.5-flash-lite", primary_model, str(primary_err)[:120])
-                response = client.models.generate_content(
-                    model="gemini-2.5-flash-lite",
-                    contents=gemini_contents,
-                    config=config,
-                )
-            else:
-                raise
+        response = generate_content_with_resilience(
+            contents=gemini_contents,
+            config=config,
+        )
 
         # Check for function calls
         tool_calls = []
@@ -294,9 +276,17 @@ def _call_llm_turn(messages: List[Dict[str, Any]], tools: List[Dict[str, Any]]) 
         text = response.text if response.text else None
         return LLMTurnResponse(text=text, tool_calls=tool_calls)
 
+    except LLMCallExhaustedError as e:
+        logger.error("LLM provider exhausted retries (retry_count=%d): %s", e.retry_count, str(e))
+        return LLMTurnResponse(
+            text=None,
+            is_error=True,
+            error_detail=str(e),
+            retry_count=e.retry_count,
+        )
     except Exception as e:
-        logger.exception("LLM provider call failed or timed out: %s", str(e))
-        return LLMTurnResponse(text=None, is_error=True, error_detail=str(e))
+        logger.exception("Unexpected LLM provider error: %s", str(e))
+        return LLMTurnResponse(text=None, is_error=True, error_detail=str(e), retry_count=0)
 
 
 def run_turn(
@@ -367,7 +357,37 @@ def run_turn(
         for h in history:
             formatted_messages.append({"role": h.role, "content": h.content})
 
+        # Restore any already-executed tool results from an interrupted/failed previous turn
+        # so retries never re-run tools that already succeeded.
+        pending_tools = (
+            session.query(ToolExecution)
+            .filter(
+                ToolExecution.channel == channel_clean,
+                ToolExecution.chat_id == chat_id_clean,
+                ToolExecution.consumed_in_turn.is_(False),
+            )
+            .order_by(ToolExecution.id.asc())
+            .all()
+        )
+        prior_tool_cache: Dict[str, Dict[str, Any]] = {}
+        for pt in pending_tools:
+            cache_key = f"{pt.tool_name}:{pt.args_json}"
+            try:
+                parsed_res = json.loads(pt.result_json)
+            except Exception:
+                parsed_res = {"raw": pt.result_json}
+            prior_tool_cache[cache_key] = parsed_res
+            formatted_messages.append({
+                "role": "assistant",
+                "content": f"[Tool Call: {pt.tool_name}({pt.args_json})]",
+            })
+            formatted_messages.append({
+                "role": "user",
+                "content": f"[Tool Result: {pt.result_json}]",
+            })
+
         reply_text = ""
+        turn_failed = False
         step = 0
 
         # 4. Multi-step loop (capped at MAX_STEPS = 5)
@@ -390,6 +410,7 @@ def run_turn(
 
             # Handle LLM provider errors or timeouts gracefully
             if getattr(llm_response, "is_error", False):
+                turn_failed = True
                 from app.services.conversation import notify_owner
                 notify_owner(
                     db=session,
@@ -397,6 +418,7 @@ def run_turn(
                     payload={
                         "channel": channel_clean,
                         "chat_id": chat_id_clean,
+                        "retry_count": getattr(llm_response, "retry_count", 0),
                         "error": getattr(llm_response, "error_detail", "Unknown LLM error"),
                     },
                     adapter=adapter,
@@ -410,21 +432,42 @@ def run_turn(
             # If model produced tool call(s)
             if llm_response.tool_calls:
                 for tc in llm_response.tool_calls:
-                    bid = tc.args.get("booking_id") if isinstance(tc.args, dict) else None
-                    with booking_log_context(int(bid) if isinstance(bid, (int, str)) and str(bid).isdigit() else None):
-                        tool_res = _execute_tool(
-                            name=tc.name,
-                            args=tc.args,
+                    canonical_args = json.dumps(tc.args or {}, sort_keys=True)
+                    cache_key = f"{tc.name}:{canonical_args}"
+
+                    if cache_key in prior_tool_cache:
+                        logger.info("Reusing persisted tool result for %s without re-running", tc.name)
+                        tool_res = prior_tool_cache[cache_key]
+                    else:
+                        bid = tc.args.get("booking_id") if isinstance(tc.args, dict) else None
+                        with booking_log_context(int(bid) if isinstance(bid, (int, str)) and str(bid).isdigit() else None):
+                            tool_res = _execute_tool(
+                                name=tc.name,
+                                args=tc.args,
+                                channel=channel_clean,
+                                chat_id=chat_id_clean,
+                                db=session,
+                                adapter=adapter,
+                            )
+
+                        # Persist executed tool result immediately as soon as it runs
+                        exec_row = ToolExecution(
                             channel=channel_clean,
                             chat_id=chat_id_clean,
-                            db=session,
-                            adapter=adapter,
+                            tool_name=tc.name,
+                            args_json=canonical_args,
+                            result_json=json.dumps(tool_res),
+                            consumed_in_turn=False,
                         )
+                        session.add(exec_row)
+                        session.commit()
+                        pending_tools.append(exec_row)
+                        prior_tool_cache[cache_key] = tool_res
 
                     # Add tool interaction to message list for the next turn in the loop
                     formatted_messages.append({
                         "role": "assistant",
-                        "content": f"[Tool Call: {tc.name}({json.dumps(tc.args)})]",
+                        "content": f"[Tool Call: {tc.name}({canonical_args})]",
                     })
                     formatted_messages.append({
                         "role": "user",
@@ -449,6 +492,11 @@ def run_turn(
             reply_text = (
                 "Aapki query check kar li hai. Kripya batayein kya booking aage process karein?"
             )
+
+        # Mark persisted tool executions as consumed only if turn completed without LLM error
+        if not turn_failed and pending_tools:
+            for pt in pending_tools:
+                pt.consumed_in_turn = True
 
         # 5. Persist assistant reply
         asst_msg = Message(

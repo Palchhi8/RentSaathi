@@ -76,22 +76,53 @@ def tool_create_booking(
     if not vehicle or not vehicle.active:
         return {"error": f"Vehicle #{vehicle_id} is not available."}
 
+    channel_clean = channel.strip().lower()
+    chat_id_clean = str(chat_id).strip()
+    days = (end_d - start_d).days
+    settings_row = get_or_create_settings(db)
+
+    # Idempotency: return existing active booking for same chat, vehicle, and dates
+    existing = (
+        db.query(Booking)
+        .filter(
+            Booking.customer_channel == channel_clean,
+            Booking.customer_chat_id == chat_id_clean,
+            Booking.vehicle_id == vehicle.id,
+            Booking.start_date == start_d,
+            Booking.end_date == end_d,
+            Booking.status.notin_(["cancelled", "closed"]),
+        )
+        .order_by(Booking.id.desc())
+        .first()
+    )
+    if existing:
+        return {
+            "booking_id": existing.id,
+            "vehicle_name": vehicle.name,
+            "status": existing.status,
+            "total_amount": existing.total_amount,
+            "advance_amount": existing.advance_amount,
+            "currency": settings_row.currency,
+            "start_date": str(existing.start_date),
+            "end_date": str(existing.end_date),
+            "days": days,
+            "idempotent": True,
+        }
+
     if not is_available(db, vehicle.id, start_d, end_d):
         return {
             "error": f"Vehicle '{vehicle.name}' is not available for {start_d} to {end_d}."
         }
 
-    days = (end_d - start_d).days
     total_amount = round(days * vehicle.price_per_day, 2)
-    settings_row = get_or_create_settings(db)
     advance_amount = round(total_amount * (settings_row.advance_percent / 100.0), 2)
     report_token = secrets.token_urlsafe(24)
 
     booking = Booking(
         vehicle_id=vehicle.id,
         customer_name=customer_name.strip(),
-        customer_channel=channel.strip().lower(),
-        customer_chat_id=str(chat_id).strip(),
+        customer_channel=channel_clean,
+        customer_chat_id=chat_id_clean,
         start_date=start_d,
         end_date=end_d,
         total_amount=total_amount,
