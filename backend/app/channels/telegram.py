@@ -14,6 +14,9 @@ from typing import Any, List, Optional, Tuple, Union
 from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
     Update,
 )
 from telegram.constants import ChatAction
@@ -68,6 +71,7 @@ class TelegramAdapter(ChannelAdapter):
         app.add_handler(CallbackQueryHandler(self._on_callback_query))
 
         # Message handlers
+        app.add_handler(MessageHandler(filters.CONTACT, self._on_contact_message))
         app.add_handler(MessageHandler(filters.PHOTO, self._on_photo_message))
         app.add_handler(MessageHandler(filters.TEXT & (~filters.COMMAND), self._on_text_message))
 
@@ -81,6 +85,25 @@ class TelegramAdapter(ChannelAdapter):
             return True
         except Exception as e:
             logger.exception("Failed to send telegram text to chat %s: %s", chat_id, e)
+            return False
+
+    async def send_contact_request(
+        self,
+        chat_id: str,
+        text: str,
+        button_label: str = "Share Phone Number",
+    ) -> bool:
+        """Send message with native Telegram contact-sharing button."""
+        try:
+            markup = ReplyKeyboardMarkup(
+                [[KeyboardButton(text=button_label, request_contact=True)]],
+                resize_keyboard=True,
+                one_time_keyboard=True,
+            )
+            await self.bot.send_message(chat_id=int(chat_id), text=text, reply_markup=markup)
+            return True
+        except Exception as e:
+            logger.exception("Failed to send contact request to chat %s: %s", chat_id, e)
             return False
 
     async def send_typing(self, chat_id: str) -> None:
@@ -270,6 +293,47 @@ class TelegramAdapter(ChannelAdapter):
                         await self.send_text(chat_id=str(query.message.chat_id), text=prompt_msg)
                 finally:
                     db.close()
+        elif data.startswith("terms:"):
+            action = data.split(":", 1)[1].strip().lower()
+            chat_id = str(query.message.chat_id) if query.message else str(update.effective_chat.id)
+            await query.answer("Recorded.")
+            from app.services.conversation import handle_incoming
+
+            cmd = "/terms_accept" if action == "accept" else "/terms_decline"
+            reply = await handle_incoming(
+                channel="telegram",
+                chat_id=chat_id,
+                text=cmd,
+                adapter=self,
+            )
+            if reply and reply.get("text") and not reply.get("already_sent"):
+                await self.send_text(chat_id=chat_id, text=reply["text"])
+
+    async def _on_contact_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        from app.services.conversation import handle_incoming
+
+        if not update.message or not update.message.contact:
+            return
+
+        chat_id = str(update.effective_chat.id)
+        contact = update.message.contact
+        phone = contact.phone_number
+        contact_name = " ".join(p for p in [contact.first_name, contact.last_name] if p).strip() or None
+
+        async with self._typing_indicator(chat_id):
+            reply = await handle_incoming(
+                channel="telegram",
+                chat_id=chat_id,
+                contact_phone=phone,
+                contact_name=contact_name,
+                adapter=self,
+            )
+        if reply and reply.get("text") and not reply.get("already_sent"):
+            await self.bot.send_message(
+                chat_id=int(chat_id),
+                text=reply["text"],
+                reply_markup=ReplyKeyboardRemove(),
+            )
 
     async def _on_text_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         from app.services.conversation import handle_incoming
@@ -285,7 +349,7 @@ class TelegramAdapter(ChannelAdapter):
                 text=update.message.text,
                 adapter=self,
             )
-        if reply and reply.get("text"):
+        if reply and reply.get("text") and not reply.get("already_sent"):
             await self.send_text(chat_id=chat_id, text=reply["text"])
 
     async def _on_photo_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -307,7 +371,7 @@ class TelegramAdapter(ChannelAdapter):
                 photo=bytes(photo_bytes),
                 adapter=self,
             )
-        if reply and reply.get("text"):
+        if reply and reply.get("text") and not reply.get("already_sent"):
             await self.send_text(chat_id=chat_id, text=reply["text"])
 
     def run_polling(self) -> None:

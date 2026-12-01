@@ -256,6 +256,28 @@ def build_state_context_block(
     else:
         lines.append("Customer active bookings: none")
 
+    from app.models import CustomerProfile
+    from app.routers.settings import get_or_create_settings
+    from app.services.verification import is_verification_submitted
+
+    shop_settings = get_or_create_settings(db)
+    profile = (
+        db.query(CustomerProfile)
+        .filter(CustomerProfile.channel == channel, CustomerProfile.chat_id == chat_id)
+        .first()
+    )
+    if profile and profile.status == "blocked":
+        lines.append("Customer verification status: BLOCKED (must NOT create bookings or confirm rentals).")
+    elif getattr(shop_settings, "verification_required", False):
+        submitted = is_verification_submitted(db, profile)
+        step = profile.verification_step if profile else "awaiting_phone"
+        lines.append(
+            f"Customer verification required=True, submitted={submitted}, "
+            f"profile_status={profile.status if profile else 'needs_review'}, step={step or 'none'}"
+        )
+    if getattr(shop_settings, "deposit_amount", 0.0) > 0:
+        lines.append(f"Shop refundable security deposit per booking: ₹{float(shop_settings.deposit_amount):.2f}")
+
     # Distinct active vehicle types and pricing summary from DB
     active_vehicles = db.query(Vehicle).filter(Vehicle.active.is_(True)).all()
     distinct_types = sorted({v.type for v in active_vehicles if v.type})

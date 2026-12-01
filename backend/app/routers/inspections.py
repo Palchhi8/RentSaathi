@@ -334,6 +334,7 @@ def record_damage_decision(
             report_id=report_id,
             decision=payload.decision,
             damage_charge=payload.damage_charge or 0.0,
+            deposit_action=payload.deposit_action,
         )
         booking = db.query(Booking).filter(Booking.id == report.booking_id).first()
         return DecisionResponse(
@@ -343,6 +344,9 @@ def record_damage_decision(
             decision=report.owner_decision,
             damage_charge=report.damage_charge or 0.0,
             booking_status=booking.status if booking else "closed",
+            deposit_resolution=getattr(booking, "deposit_resolution", "none") if booking else "none",
+            deposit_deducted=float(getattr(booking, "deposit_deducted", 0.0) or 0.0) if booking else 0.0,
+            deposit_refunded=float(getattr(booking, "deposit_refunded", 0.0) or 0.0) if booking else 0.0,
         )
     except ValueError as ve:
         raise HTTPException(

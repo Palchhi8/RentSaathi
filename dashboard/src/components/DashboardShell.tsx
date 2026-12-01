@@ -10,6 +10,7 @@ import {
   Menu,
   Settings as SettingsIcon,
   ShieldAlert,
+  Users,
   X,
 } from "lucide-react";
 
@@ -50,6 +51,7 @@ export default function DashboardShell({
   const navItems = [
     { href: "/bookings", label: "Bookings", icon: CalendarDays },
     { href: "/fleet", label: "Fleet & Calendar", icon: Bike },
+    { href: "/customers", label: "Customers", icon: Users },
     { href: "/settings", label: "Settings", icon: SettingsIcon },
   ];
 

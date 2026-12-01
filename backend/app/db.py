@@ -1,7 +1,7 @@
 """Database connection and session management with SQLite WAL concurrency."""
 import os
 from typing import Generator, Optional
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, sessionmaker, Session
 
@@ -40,6 +40,38 @@ class Base(DeclarativeBase):
     pass
 
 
+def _ensure_sqlite_columns(target_engine: Engine) -> None:
+    """Safely add newly introduced columns to existing SQLite tables if absent."""
+    if not str(target_engine.url).startswith("sqlite"):
+        return
+
+    expected_additions = {
+        "settings": {
+            "verification_required": "BOOLEAN NOT NULL DEFAULT 0",
+            "deposit_amount": "FLOAT NOT NULL DEFAULT 0.0",
+            "id_retention_days": "INTEGER NOT NULL DEFAULT 30",
+            "rental_terms_text": "TEXT NOT NULL DEFAULT ''",
+        },
+        "bookings": {
+            "deposit_amount": "FLOAT NOT NULL DEFAULT 0.0",
+            "deposit_held": "FLOAT NOT NULL DEFAULT 0.0",
+            "deposit_resolution": "VARCHAR(20) NOT NULL DEFAULT 'none'",
+            "deposit_deducted": "FLOAT NOT NULL DEFAULT 0.0",
+            "deposit_refunded": "FLOAT NOT NULL DEFAULT 0.0",
+        },
+    }
+
+    insp = inspect(target_engine)
+    with target_engine.begin() as conn:
+        for table_name, cols in expected_additions.items():
+            if not insp.has_table(table_name):
+                continue
+            existing = {c["name"] for c in insp.get_columns(table_name)}
+            for col_name, ddl in cols.items():
+                if col_name not in existing:
+                    conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {ddl}"))
+
+
 def init_db(engine_override: Optional[Engine] = None) -> None:
     """
     Initialize database schema.
@@ -49,6 +81,7 @@ def init_db(engine_override: Optional[Engine] = None) -> None:
     
     target_engine = engine_override or engine
     Base.metadata.create_all(bind=target_engine)
+    _ensure_sqlite_columns(target_engine)
 
 
 def get_db() -> Generator[Session, None, None]:

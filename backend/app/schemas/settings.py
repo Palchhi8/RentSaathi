@@ -8,6 +8,10 @@ class SettingBase(BaseModel):
     currency: str = Field(default="INR", max_length=10)
     rate_limit_per_minute: int = Field(default=10, gt=0)
     daily_llm_call_cap: int = Field(default=500, gt=0)
+    verification_required: bool = Field(default=False)
+    deposit_amount: float = Field(default=0.0, ge=0.0)
+    id_retention_days: int = Field(default=30, gt=0)
+    rental_terms_text: str = Field(default="")
 
 
 class SettingUpdate(BaseModel):
@@ -16,6 +20,10 @@ class SettingUpdate(BaseModel):
     currency: str = Field(default="INR", max_length=10)
     rate_limit_per_minute: int = Field(default=10, gt=0)
     daily_llm_call_cap: int = Field(default=500, gt=0)
+    verification_required: bool = Field(default=False)
+    deposit_amount: float = Field(default=0.0, ge=0.0)
+    id_retention_days: int = Field(default=30, gt=0)
+    rental_terms_text: str = Field(default="")
 
 
 class SettingResponse(SettingBase):

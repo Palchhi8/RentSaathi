@@ -126,6 +126,19 @@ def tool_create_booking(
     days = (end_d - start_d).days
     settings_row = get_or_create_settings(db)
 
+    from app.services.verification import (
+        get_next_verification_step,
+        get_or_create_customer_profile,
+        is_customer_blocked,
+        is_verification_submitted,
+    )
+
+    if is_customer_blocked(db, channel_clean, chat_id_clean):
+        return {"error": "Customer profile is blocked and cannot create bookings."}
+
+    profile = get_or_create_customer_profile(db, channel_clean, chat_id_clean, full_name=customer_name)
+    deposit_amt = float(getattr(settings_row, "deposit_amount", 0.0) or 0.0)
+
     # Idempotency: return existing active booking for same chat, vehicle, and dates
     existing = (
         db.query(Booking)
@@ -172,6 +185,7 @@ def tool_create_booking(
         end_date=end_d,
         total_amount=total_amount,
         advance_amount=advance_amount,
+        deposit_amount=deposit_amt,
         status="inquiry",
         report_token=report_token,
     )
@@ -180,16 +194,29 @@ def tool_create_booking(
     db.commit()
     db.refresh(booking)
 
+    verification_pending = bool(
+        getattr(settings_row, "verification_required", False)
+        and not is_verification_submitted(db, profile)
+    )
+    next_verification_step = None
+    if verification_pending:
+        next_verification_step = get_next_verification_step(db, profile)
+        profile.verification_step = next_verification_step
+        db.commit()
+
     return {
         "booking_id": booking.id,
         "vehicle_name": vehicle.name,
         "status": booking.status,
         "total_amount": booking.total_amount,
         "advance_amount": booking.advance_amount,
+        "deposit_amount": booking.deposit_amount,
         "currency": settings_row.currency,
         "start_date": str(booking.start_date),
         "end_date": str(booking.end_date),
         "days": days,
+        "verification_required": verification_pending,
+        "next_verification_step": next_verification_step,
     }
 
 
@@ -198,10 +225,46 @@ def tool_create_payment_link(
     booking_id: int,
 ) -> Dict[str, Any]:
     """
-    Create a payment link for the booking advance amount.
+    Create a payment link for the booking advance (and deposit if > 0).
+    If verification is required and incomplete, returns verification_required instead.
     If Razorpay keys are not configured, returns a clear error and directs the agent to escalate.
     """
     from app.services.payments import create_razorpay_payment_link, razorpay_mode
+    from app.services.verification import (
+        get_next_verification_step,
+        get_or_create_customer_profile,
+        is_customer_blocked,
+        is_verification_submitted,
+    )
+
+    booking = db.query(Booking).filter(Booking.id == booking_id).first()
+    if not booking:
+        return {"error": f"Booking #{booking_id} not found."}
+
+    if is_customer_blocked(db, booking.customer_channel, booking.customer_chat_id):
+        return {"error": "Customer profile is blocked and cannot confirm bookings."}
+
+    settings_row = get_or_create_settings(db)
+    if getattr(settings_row, "verification_required", False):
+        profile = get_or_create_customer_profile(
+            db,
+            booking.customer_channel,
+            booking.customer_chat_id,
+            full_name=booking.customer_name,
+        )
+        if not is_verification_submitted(db, profile):
+            next_step = get_next_verification_step(db, profile)
+            profile.verification_step = next_step
+            db.commit()
+            return {
+                "status": "verification_required",
+                "booking_id": booking.id,
+                "next_step": next_step,
+                "message": (
+                    "Customer verification (phone, driving licence, selfie, and terms acceptance) "
+                    "must be completed before generating a payment link or confirming this booking."
+                ),
+            }
 
     booking = db.query(Booking).filter(Booking.id == booking_id).first()
     if not booking:

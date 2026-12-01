@@ -23,6 +23,39 @@ logger = logging.getLogger(__name__)
 UPLOAD_ROOT = os.path.abspath("uploads")
 
 
+def calculate_invoice_totals(booking: Booking) -> dict:
+    """Calculate rental, advance, damage, deposit, and final balance due for a booking."""
+    rental_amount = float(booking.total_amount)
+    advance_paid = float(booking.advance_amount)
+
+    damage_charge = 0.0
+    owner_decision = "N/A"
+    if booking.damage_report:
+        owner_decision = booking.damage_report.owner_decision or "pending"
+        damage_charge = float(booking.damage_report.damage_charge or 0.0)
+
+    deposit_amount = float(getattr(booking, "deposit_amount", 0.0) or 0.0)
+    deposit_held = float(getattr(booking, "deposit_held", 0.0) or 0.0)
+    deposit_resolution = getattr(booking, "deposit_resolution", "none") or "none"
+    deposit_deducted = float(getattr(booking, "deposit_deducted", 0.0) or 0.0)
+    deposit_refunded = float(getattr(booking, "deposit_refunded", 0.0) or 0.0)
+
+    total_due = max(0.0, round((rental_amount - advance_paid) + damage_charge - deposit_deducted, 2))
+
+    return {
+        "rental_amount": rental_amount,
+        "advance_paid": advance_paid,
+        "damage_charge": damage_charge,
+        "owner_decision": owner_decision,
+        "deposit_amount": deposit_amount,
+        "deposit_held": deposit_held,
+        "deposit_resolution": deposit_resolution,
+        "deposit_deducted": deposit_deducted,
+        "deposit_refunded": deposit_refunded,
+        "total_due": total_due,
+    }
+
+
 def generate_invoice_pdf(
     booking: Booking,
     db: Session,
@@ -30,7 +63,7 @@ def generate_invoice_pdf(
 ) -> str:
     """
     Generate a professional PDF invoice for a booking using reportlab.
-    Calculates rental amount, advance paid, approved damage charge, and total due.
+    Calculates rental amount, advance paid, approved damage charge, security deposit, and total due.
     Saves to uploads/{booking.id}/invoice.pdf and returns the file path.
     """
     if out_path:
@@ -53,17 +86,16 @@ def generate_invoice_pdf(
 
     # Calculate financial numbers
     days = max(1, (booking.end_date - booking.start_date).days)
-    rental_amount = float(booking.total_amount)
-    advance_paid = float(booking.advance_amount)
-
-    damage_charge = 0.0
-    owner_decision = "N/A"
-    if booking.damage_report:
-        owner_decision = booking.damage_report.owner_decision or "pending"
-        damage_charge = float(booking.damage_report.damage_charge or 0.0)
-
-    # Balance payable / total due
-    total_due = max(0.0, (rental_amount - advance_paid) + damage_charge)
+    totals = calculate_invoice_totals(booking)
+    rental_amount = totals["rental_amount"]
+    advance_paid = totals["advance_paid"]
+    damage_charge = totals["damage_charge"]
+    owner_decision = totals["owner_decision"]
+    deposit_held = totals["deposit_held"]
+    deposit_resolution = totals["deposit_resolution"]
+    deposit_deducted = totals["deposit_deducted"]
+    deposit_refunded = totals["deposit_refunded"]
+    total_due = totals["total_due"]
 
     # Build PDF with ReportLab
     doc = SimpleDocTemplate(
@@ -174,6 +206,26 @@ def generate_invoice_pdf(
             Paragraph(dec_desc, body_style),
             Paragraph(f"₹{damage_charge:.2f}", body_style),
         ])
+
+    # Security deposit rows if held
+    if deposit_held > 0:
+        item_rows.append([
+            Paragraph("Security Deposit Held", body_style),
+            Paragraph(f"Resolution: {deposit_resolution.capitalize()}", body_style),
+            Paragraph(f"₹{deposit_held:.2f}", body_style),
+        ])
+        if deposit_resolution == "deducted" and deposit_deducted > 0:
+            item_rows.append([
+                Paragraph("Security Deposit Deducted", body_style),
+                Paragraph("Applied toward damage/charges", body_style),
+                Paragraph(f"-₹{deposit_deducted:.2f}", body_style),
+            ])
+        if deposit_refunded > 0:
+            item_rows.append([
+                Paragraph("Security Deposit Refundable / Refunded", body_style),
+                Paragraph("Returned to customer", body_style),
+                Paragraph(f"₹{deposit_refunded:.2f}", body_style),
+            ])
 
     # Total Due row
     item_rows.append([

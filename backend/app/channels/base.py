@@ -52,8 +52,23 @@ class InMemoryChannelAdapter:
         self.sent_texts: List[Dict[str, str]] = []
         self.sent_photos: List[Dict[str, Any]] = []
         self.sent_buttons: List[Dict[str, Any]] = []
+        self.sent_contact_requests: List[Dict[str, str]] = []
 
     async def send_text(self, chat_id: str, text: str) -> bool:
+        self.sent_texts.append({"chat_id": str(chat_id), "text": str(text)})
+        return True
+
+    async def send_contact_request(
+        self,
+        chat_id: str,
+        text: str,
+        button_label: str = "Share Phone Number",
+    ) -> bool:
+        self.sent_contact_requests.append({
+            "chat_id": str(chat_id),
+            "text": str(text),
+            "button_label": button_label,
+        })
         self.sent_texts.append({"chat_id": str(chat_id), "text": str(text)})
         return True
 

@@ -45,6 +45,8 @@ htmlcov/
 # Local uploads & samples output
 uploads/
 backend/uploads/
+private_verification/
+backend/private_verification/
 
 # Local database files
 *.db

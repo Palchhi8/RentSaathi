@@ -99,7 +99,19 @@ def create_booking(
     total_amount = round(duration_days * vehicle.price_per_day, 2)
 
     settings_row = get_or_create_settings(db)
+    from app.services.verification import get_or_create_customer_profile, is_customer_blocked
+
+    ch_clean = payload.customer_channel.strip().lower()
+    cid_clean = payload.customer_chat_id.strip()
+    if is_customer_blocked(db, ch_clean, cid_clean):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Customer profile is blocked and cannot create bookings.",
+        )
+    get_or_create_customer_profile(db, ch_clean, cid_clean, full_name=payload.customer_name)
+
     advance_amount = round(total_amount * (settings_row.advance_percent / 100.0), 2)
+    deposit_amount = float(getattr(settings_row, "deposit_amount", 0.0) or 0.0)
 
     report_token = secrets.token_urlsafe(24)
 
@@ -107,12 +119,13 @@ def create_booking(
     booking = Booking(
         vehicle_id=vehicle.id,
         customer_name=payload.customer_name.strip(),
-        customer_channel=payload.customer_channel.strip().lower(),
-        customer_chat_id=payload.customer_chat_id.strip(),
+        customer_channel=ch_clean,
+        customer_chat_id=cid_clean,
         start_date=payload.start_date,
         end_date=payload.end_date,
         total_amount=total_amount,
         advance_amount=advance_amount,
+        deposit_amount=deposit_amount,
         status="inquiry",
         report_token=report_token,
     )
@@ -192,6 +205,17 @@ def get_booking(
             "created_at": booking.damage_report.created_at,
         }
 
+    from app.models import CustomerProfile
+
+    cust_profile = (
+        db.query(CustomerProfile)
+        .filter(
+            CustomerProfile.channel == booking.customer_channel,
+            CustomerProfile.chat_id == booking.customer_chat_id,
+        )
+        .first()
+    )
+
     return {
         "id": booking.id,
         "vehicle_id": booking.vehicle_id,
@@ -201,16 +225,62 @@ def get_booking(
         "customer_name": booking.customer_name,
         "customer_channel": booking.customer_channel,
         "customer_chat_id": booking.customer_chat_id,
+        "customer_profile": {
+            "id": cust_profile.id,
+            "status": cust_profile.status,
+            "phone": cust_profile.phone,
+        }
+        if cust_profile
+        else None,
         "start_date": booking.start_date,
         "end_date": booking.end_date,
         "total_amount": booking.total_amount,
         "advance_amount": booking.advance_amount,
+        "deposit_amount": float(getattr(booking, "deposit_amount", 0.0) or 0.0),
+        "deposit_held": float(getattr(booking, "deposit_held", 0.0) or 0.0),
+        "deposit_resolution": getattr(booking, "deposit_resolution", "none") or "none",
+        "deposit_deducted": float(getattr(booking, "deposit_deducted", 0.0) or 0.0),
+        "deposit_refunded": float(getattr(booking, "deposit_refunded", 0.0) or 0.0),
         "status": booking.status,
         "report_token": booking.report_token,
         "created_at": booking.created_at,
         "pickup_photos": pickup_photos,
         "return_photos": return_photos,
         "damage_report": report_data,
+    }
+
+
+@router.post("/bookings/{booking_id}/deposit")
+def settle_booking_deposit(
+    booking_id: int,
+    payload: dict,
+    db: Session = Depends(get_db),
+    _owner: Owner = Depends(get_current_owner),
+):
+    """Owner chooses to refund or deduct held security deposit and closes/updates invoice."""
+    booking = db.query(Booking).filter(Booking.id == booking_id).first()
+    if not booking:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Booking #{booking_id} not found")
+
+    action = str(payload.get("action") or "").strip().lower()
+    if action not in ("refund", "deduct"):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="action must be 'refund' or 'deduct'")
+
+    from app.services.reports import settle_deposit
+
+    settle_deposit(booking, db, deposit_action=action, damage_charge=float(payload.get("deduct_amount") or 0.0))
+    if booking.status == "under_review":
+        move(booking, "closed", db=db)
+    db.commit()
+    invoice_path = generate_invoice_pdf(booking, db)
+    return {
+        "booking_id": booking.id,
+        "deposit_held": booking.deposit_held,
+        "deposit_resolution": booking.deposit_resolution,
+        "deposit_deducted": booking.deposit_deducted,
+        "deposit_refunded": booking.deposit_refunded,
+        "booking_status": booking.status,
+        "invoice_generated": os.path.exists(invoice_path),
     }
 
 

@@ -38,6 +38,16 @@ interface BookingDetail {
   end_date: string;
   total_amount: number;
   advance_amount: number;
+  deposit_amount: number;
+  deposit_held: number;
+  deposit_resolution: string;
+  deposit_deducted: number;
+  deposit_refunded: number;
+  customer_profile: {
+    id: number;
+    status: string;
+    phone: string | null;
+  } | null;
   status: string;
   report_token: string;
   created_at: string;
@@ -80,6 +90,7 @@ function BookingDetailContent({
   const [error, setError] = useState("");
 
   const [damageChargeInput, setDamageChargeInput] = useState("0");
+  const [depositActionInput, setDepositActionInput] = useState<"refund" | "deduct">("refund");
   const [submittingDecision, setSubmittingDecision] = useState(false);
   const [decisionMessage, setDecisionMessage] = useState("");
 
@@ -116,6 +127,9 @@ function BookingDetailContent({
         setBooking(result.data);
         if (result.data.damage_report) {
           setDamageChargeInput(String(result.data.damage_report.damage_charge || 0));
+          setDepositActionInput(
+            (result.data.damage_report.damage_charge || 0) > 0 ? "deduct" : "refund"
+          );
         }
       }
       setLoading(false);
@@ -152,6 +166,7 @@ function BookingDetailContent({
         body: JSON.stringify({
           decision,
           damage_charge: chargeValue,
+          deposit_action: booking.deposit_held > 0 ? depositActionInput : undefined,
         }),
       });
       if (!res.ok) {
@@ -187,8 +202,18 @@ function BookingDetailContent({
                 Booking #{bookingId}
               </h1>
               {booking && (
-                <p className="text-sm text-slate-500">
-                  {booking.vehicle_name} • {booking.customer_name} ({booking.customer_channel})
+                <p className="text-sm text-slate-500 flex items-center gap-2">
+                  <span>
+                    {booking.vehicle_name} • {booking.customer_name} ({booking.customer_channel})
+                  </span>
+                  {booking.customer_profile && (
+                    <Link
+                      href={`/customers?id=${booking.customer_profile.id}`}
+                      className="text-xs font-semibold px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 hover:bg-indigo-50 hover:text-indigo-700"
+                    >
+                      Trust: {booking.customer_profile.status}
+                    </Link>
+                  )}
                 </p>
               )}
             </div>
@@ -272,7 +297,7 @@ function BookingDetailContent({
                 </div>
               )}
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mt-6 pt-5 border-t border-slate-100 text-sm">
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-4 mt-6 pt-5 border-t border-slate-100 text-sm">
                 <div>
                   <span className="text-slate-500 block">Rental Dates</span>
                   <span className="font-semibold text-slate-900">
@@ -290,6 +315,19 @@ function BookingDetailContent({
                   <span className="font-semibold text-slate-900">
                     ₹{booking.advance_amount.toFixed(2)}
                   </span>
+                </div>
+                <div>
+                  <span className="text-slate-500 block">Security Deposit</span>
+                  <span className="font-semibold text-slate-900">
+                    ₹{(booking.deposit_held || booking.deposit_amount || 0).toFixed(2)}
+                  </span>
+                  {booking.deposit_resolution !== "none" && (
+                    <span className="block text-xs text-slate-500 capitalize">
+                      {booking.deposit_resolution}
+                      {booking.deposit_deducted > 0 ? ` (Deducted ₹${booking.deposit_deducted.toFixed(2)})` : ""}
+                      {booking.deposit_refunded > 0 ? ` (Refund ₹${booking.deposit_refunded.toFixed(2)})` : ""}
+                    </span>
+                  )}
                 </div>
               </div>
             </div>
@@ -326,6 +364,23 @@ function BookingDetailContent({
                         className="w-28 px-2.5 py-1.5 border border-slate-300 rounded-md text-sm text-slate-900 bg-white"
                       />
                     </div>
+                    {booking.deposit_held > 0 && (
+                      <div>
+                        <label className="block text-xs font-medium text-slate-600 mb-1">
+                          Deposit Held (₹{booking.deposit_held.toFixed(0)})
+                        </label>
+                        <select
+                          value={depositActionInput}
+                          onChange={(e) =>
+                            setDepositActionInput(e.target.value as "refund" | "deduct")
+                          }
+                          className="px-2.5 py-1.5 border border-slate-300 rounded-md text-sm text-slate-900 bg-white"
+                        >
+                          <option value="refund">Refund Deposit</option>
+                          <option value="deduct">Deduct from Deposit</option>
+                        </select>
+                      </div>
+                    )}
                     <button
                       onClick={() => handleDecision("confirmed")}
                       disabled={submittingDecision}

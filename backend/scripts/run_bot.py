@@ -15,8 +15,9 @@ if backend_dir not in sys.path:
 
 from app.channels.telegram import TelegramAdapter
 from app.config import settings
-from app.db import init_db
+from app.db import SessionLocal, init_db
 from app.logging_config import configure_logging
+from app.services.verification import purge_expired_verification_docs
 
 configure_logging()
 logger = logging.getLogger("rentsaathi_bot")
@@ -30,6 +31,16 @@ def main():
     # 1. Initialize SQLite database and models
     init_db()
     logger.info("Database initialized.")
+
+    # Run startup verification file retention check cleanly
+    try:
+        db = SessionLocal()
+        try:
+            purge_expired_verification_docs(db)
+        finally:
+            db.close()
+    except Exception as e:
+        logger.warning("Startup retention purge skipped: %s", e)
 
     # 2. Check token
     if not settings.telegram_bot_token:

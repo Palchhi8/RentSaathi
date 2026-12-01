@@ -20,6 +20,10 @@ def get_or_create_settings(db: Session) -> Setting:
             currency="INR",
             rate_limit_per_minute=10,
             daily_llm_call_cap=500,
+            verification_required=False,
+            deposit_amount=0.0,
+            id_retention_days=30,
+            rental_terms_text="",
         )
         db.add(setting)
         db.commit()
@@ -49,6 +53,10 @@ def update_settings(
     setting.currency = payload.currency.strip().upper()
     setting.rate_limit_per_minute = payload.rate_limit_per_minute
     setting.daily_llm_call_cap = payload.daily_llm_call_cap
+    setting.verification_required = payload.verification_required
+    setting.deposit_amount = float(payload.deposit_amount)
+    setting.id_retention_days = payload.id_retention_days
+    setting.rental_terms_text = (payload.rental_terms_text or "").strip()
     db.commit()
     db.refresh(setting)
     return setting

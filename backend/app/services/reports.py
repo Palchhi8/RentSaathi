@@ -19,16 +19,51 @@ from app.services.invoice import generate_invoice_pdf
 logger = logging.getLogger(__name__)
 
 
+def settle_deposit(
+    booking: Booking,
+    db: Session,
+    deposit_action: Optional[str] = None,
+    damage_charge: float = 0.0,
+) -> Booking:
+    """Resolve held security deposit as either 'refund' or 'deduct' when closing a booking."""
+    held = float(getattr(booking, "deposit_held", 0.0) or 0.0)
+    if held <= 0:
+        return booking
+
+    action = (
+        deposit_action.strip().lower()
+        if deposit_action
+        else ("deduct" if damage_charge > 0 else "refund")
+    )
+    if action not in ("refund", "deduct"):
+        raise ValueError("deposit_action must be either 'refund' or 'deduct'.")
+
+    if action == "deduct":
+        deduct_amt = float(damage_charge or 0.0)
+        deducted = round(min(held, deduct_amt), 2) if deduct_amt > 0 else held
+        refunded = round(max(0.0, held - deducted), 2)
+        booking.deposit_resolution = "deducted"
+        booking.deposit_deducted = deducted
+        booking.deposit_refunded = refunded
+    else:
+        booking.deposit_resolution = "refunded"
+        booking.deposit_deducted = 0.0
+        booking.deposit_refunded = round(held, 2)
+
+    return booking
+
+
 def apply_owner_decision(
     db: Session,
     report_id: int,
     decision: str,
     damage_charge: float = 0.0,
+    deposit_action: Optional[str] = None,
     adapter: Optional[ChannelAdapter] = None,
 ) -> DamageReport:
     """
     Apply owner's approval or dismissal of referee damage findings.
-    Validates decision ('confirmed' | 'dismissed'), updates report,
+    Validates decision ('confirmed' | 'dismissed'), resolves held deposit if any,
     generates PDF invoice, and moves the booking to 'closed'.
     """
     clean_dec = decision.strip().lower()
@@ -43,13 +78,25 @@ def apply_owner_decision(
     if not booking:
         raise ValueError(f"Booking #{report.booking_id} not found.")
 
-    # Save decision & charge
+    # Save decision & charge & deposit resolution
     with booking_log_context(booking.id):
         report.owner_decision = clean_dec
         report.damage_charge = max(0.0, float(damage_charge)) if clean_dec == "confirmed" else 0.0
+        settle_deposit(
+            booking=booking,
+            db=db,
+            deposit_action=deposit_action,
+            damage_charge=report.damage_charge,
+        )
         db.commit()
         db.refresh(report)
-        logger.info("Owner decision applied (decision=%s, charge=%.2f)", report.owner_decision, report.damage_charge)
+        db.refresh(booking)
+        logger.info(
+            "Owner decision applied (decision=%s, charge=%.2f, deposit_resolution=%s)",
+            report.owner_decision,
+            report.damage_charge,
+            booking.deposit_resolution,
+        )
 
         # Generate invoice PDF
         invoice_path = generate_invoice_pdf(booking, db)

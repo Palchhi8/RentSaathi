@@ -60,14 +60,34 @@ def create_razorpay_payment_link(db: Session, booking_id: int) -> Dict[str, Any]
 
         client = razorpay.Client(auth=(settings.razorpay_key_id, settings.razorpay_key_secret))
 
-        # Advance amount in paise
-        amount_paise = int(round(booking.advance_amount * 100))
+        from app.routers.settings import get_or_create_settings
+
+        shop_settings = get_or_create_settings(db)
+        deposit = float(
+            booking.deposit_amount
+            if getattr(booking, "deposit_amount", 0.0) and float(booking.deposit_amount) > 0
+            else (getattr(shop_settings, "deposit_amount", 0.0) or 0.0)
+        )
+        if float(getattr(booking, "deposit_amount", 0.0) or 0.0) != deposit:
+            booking.deposit_amount = deposit
+            db.commit()
+
+        total_payable = round(float(booking.advance_amount) + deposit, 2)
+        # Total payable (advance + deposit if > 0) in paise
+        amount_paise = int(round(total_payable * 100))
+
+        desc = f"Advance payment for RentSaathi Booking #{booking.id}"
+        if deposit > 0:
+            desc = (
+                f"Advance ₹{booking.advance_amount:.2f} + Security Deposit ₹{deposit:.2f} "
+                f"for RentSaathi Booking #{booking.id}"
+            )
 
         data = {
             "amount": amount_paise,
             "currency": "INR",
             "accept_partial": False,
-            "description": f"Advance payment for RentSaathi Booking #{booking.id}",
+            "description": desc,
             "customer": {
                 "name": booking.customer_name or "Customer",
             },
@@ -75,6 +95,8 @@ def create_razorpay_payment_link(db: Session, booking_id: int) -> Dict[str, Any]
                 "booking_id": str(booking.id),
                 "channel": booking.customer_channel,
                 "chat_id": booking.customer_chat_id,
+                "advance_amount": f"{booking.advance_amount:.2f}",
+                "deposit_amount": f"{deposit:.2f}",
             },
         }
 
@@ -86,15 +108,19 @@ def create_razorpay_payment_link(db: Session, booking_id: int) -> Dict[str, Any]
             logger.exception("Failed to create Razorpay payment link: %s", e)
             raise RuntimeError(f"Razorpay API error: {str(e)}")
 
-        if mode == "test":
+        prefix = "[TEST MODE - No real money will be charged]\n" if mode == "test" else ""
+        if deposit > 0:
             message = (
-                f"[TEST MODE - No real money will be charged]\n"
-                f"Please complete your advance payment of ₹{booking.advance_amount:.2f} to confirm Booking #{booking.id}:\n"
+                f"{prefix}Please complete your payment to confirm Booking #{booking.id}:\n"
+                f"• Advance payment: ₹{booking.advance_amount:.2f}\n"
+                f"• Refundable security deposit: ₹{deposit:.2f}\n"
+                f"• Total due now: ₹{total_payable:.2f}\n"
                 f"{payment_url}"
             )
         else:
             message = (
-                f"Please complete your advance payment of ₹{booking.advance_amount:.2f} to confirm Booking #{booking.id}:\n"
+                f"{prefix}Please complete your advance payment of ₹{booking.advance_amount:.2f} "
+                f"to confirm Booking #{booking.id}:\n"
                 f"{payment_url}"
             )
 
@@ -102,7 +128,9 @@ def create_razorpay_payment_link(db: Session, booking_id: int) -> Dict[str, Any]
             "status": "success",
             "mode": mode,
             "booking_id": booking.id,
-            "amount": booking.advance_amount,
+            "advance_amount": booking.advance_amount,
+            "deposit_amount": deposit,
+            "amount": total_payable,
             "payment_url": payment_url,
             "message": message,
         }
@@ -196,13 +224,21 @@ def process_razorpay_webhook(
         if booking.status == "quoted":
             move(booking, "advance_paid", db=db)
             move(booking, "confirmed", db=db)
+            if float(getattr(booking, "deposit_amount", 0.0) or 0.0) > 0:
+                booking.deposit_held = float(booking.deposit_amount)
+                booking.deposit_resolution = "held"
             db.commit()
             db.refresh(booking)
-            logger.info("Payment confirmed via webhook; booking moved to confirmed.")
+            logger.info("Payment confirmed via webhook; booking moved to confirmed (deposit_held=%.2f).", booking.deposit_held)
 
             # Notify customer
+            deposit_line = (
+                f"\nSecurity deposit held: ₹{booking.deposit_held:.2f} (refundable/adjusted on return)."
+                if float(getattr(booking, "deposit_held", 0.0) or 0.0) > 0
+                else ""
+            )
             cust_msg = (
-                f"✅ Payment received! Your Booking #{booking.id} is confirmed.\n\n"
+                f"✅ Payment received! Your Booking #{booking.id} is confirmed.{deposit_line}\n\n"
                 f"When you arrive at the shop to pick up your vehicle, please send your 5 pickup inspection photos here."
             )
             if adapter and booking.customer_chat_id:
@@ -225,6 +261,7 @@ def process_razorpay_webhook(
                     "booking_id": booking.id,
                     "customer_name": booking.customer_name,
                     "advance_amount": booking.advance_amount,
+                    "deposit_held": booking.deposit_held,
                 },
                 adapter=adapter,
             )
@@ -233,6 +270,7 @@ def process_razorpay_webhook(
                 "status": "confirmed",
                 "booking_id": booking.id,
                 "advance_amount": booking.advance_amount,
+                "deposit_held": booking.deposit_held,
             }
 
         return {"status": "unhandled_status", "booking_status": booking.status}

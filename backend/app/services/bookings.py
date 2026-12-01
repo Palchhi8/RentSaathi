@@ -100,9 +100,32 @@ def move(booking: Booking, new_status: str, db: Optional[Session] = None) -> Boo
             f"Allowed transitions from '{current_status}': {allowed_list}"
         )
 
-    # Service layer photo enforcement when db session is available
+    # Service layer inspection & verification enforcement when db session is available
     if db is not None and getattr(booking, "id", None) is not None:
-        if new_status == "picked_up":
+        if new_status == "confirmed":
+            from app.models import CustomerProfile, Setting
+            from app.services.verification import is_verification_submitted
+
+            profile = (
+                db.query(CustomerProfile)
+                .filter(
+                    CustomerProfile.channel == booking.customer_channel,
+                    CustomerProfile.chat_id == booking.customer_chat_id,
+                )
+                .first()
+            )
+            if profile and profile.status == "blocked":
+                raise IllegalStatusTransitionError(
+                    f"Cannot confirm booking #{booking.id}: customer profile is blocked."
+                )
+            shop_settings = db.query(Setting).first()
+            if shop_settings and getattr(shop_settings, "verification_required", False):
+                if not is_verification_submitted(db, profile):
+                    raise IllegalStatusTransitionError(
+                        f"Cannot confirm booking #{booking.id}: customer verification "
+                        f"(phone, licence, selfie, and terms acceptance) is required."
+                    )
+        elif new_status == "picked_up":
             insp_status = get_inspection_status(db, booking.id)
             if not insp_status["pickup"]["complete"]:
                 raise IllegalStatusTransitionError(

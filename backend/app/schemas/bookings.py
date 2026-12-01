@@ -30,6 +30,11 @@ class BookingResponse(BaseModel):
     end_date: datetime.date
     total_amount: float
     advance_amount: float
+    deposit_amount: float = 0.0
+    deposit_held: float = 0.0
+    deposit_resolution: str = "none"
+    deposit_deducted: float = 0.0
+    deposit_refunded: float = 0.0
     status: str
     report_token: str
     created_at: datetime.datetime

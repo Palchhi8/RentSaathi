@@ -41,6 +41,10 @@ class Setting(Base):
     currency: Mapped[str] = mapped_column(String(10), default="INR")
     rate_limit_per_minute: Mapped[int] = mapped_column(Integer, default=10)
     daily_llm_call_cap: Mapped[int] = mapped_column(Integer, default=500)
+    verification_required: Mapped[bool] = mapped_column(Boolean, default=False)
+    deposit_amount: Mapped[float] = mapped_column(Float, default=0.0)
+    id_retention_days: Mapped[int] = mapped_column(Integer, default=30)
+    rental_terms_text: Mapped[str] = mapped_column(Text, default="")
 
 
 class Booking(Base):
@@ -55,6 +59,11 @@ class Booking(Base):
     end_date: Mapped[datetime.date] = mapped_column(Date, index=True)
     total_amount: Mapped[float] = mapped_column(Float)
     advance_amount: Mapped[float] = mapped_column(Float)
+    deposit_amount: Mapped[float] = mapped_column(Float, default=0.0)
+    deposit_held: Mapped[float] = mapped_column(Float, default=0.0)
+    deposit_resolution: Mapped[str] = mapped_column(String(20), default="none")  # none | held | refunded | deducted
+    deposit_deducted: Mapped[float] = mapped_column(Float, default=0.0)
+    deposit_refunded: Mapped[float] = mapped_column(Float, default=0.0)
     status: Mapped[str] = mapped_column(String(30), default="inquiry", index=True)
     report_token: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     created_at: Mapped[datetime.datetime] = mapped_column(
@@ -195,3 +204,52 @@ class ChatState(Base):
     updated_at: Mapped[datetime.datetime] = mapped_column(
         DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow
     )
+
+
+class CustomerProfile(Base):
+    __tablename__ = "customer_profiles"
+    __table_args__ = (UniqueConstraint("channel", "chat_id", name="uq_customer_profile_channel_chat"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    channel: Mapped[str] = mapped_column(String(20), index=True)
+    chat_id: Mapped[str] = mapped_column(String(100), index=True)
+    phone: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
+    full_name: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    licence_number_hash: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, index=True)
+    licence_expiry: Mapped[Optional[datetime.date]] = mapped_column(Date, nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(30), default="needs_review", index=True
+    )  # verified | needs_review | flagged | blocked
+    notes: Mapped[str] = mapped_column(Text, default="")
+    flags_json: Mapped[str] = mapped_column(Text, default="[]")
+    verification_step: Mapped[Optional[str]] = mapped_column(
+        String(30), nullable=True, default=None
+    )  # awaiting_phone | awaiting_licence | awaiting_selfie | awaiting_terms | completed
+    terms_accepted_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime, nullable=True)
+    terms_accepted_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime, default=datetime.datetime.utcnow
+    )
+    updated_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow
+    )
+
+    docs: Mapped[List["VerificationDoc"]] = relationship(
+        "VerificationDoc", back_populates="profile", cascade="all, delete-orphan"
+    )
+
+
+class VerificationDoc(Base):
+    __tablename__ = "verification_docs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    profile_id: Mapped[int] = mapped_column(ForeignKey("customer_profiles.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(20))  # licence | selfie
+    file_path: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
+    extracted_json: Mapped[str] = mapped_column(Text, default="{}")
+    retention_deleted_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime, default=datetime.datetime.utcnow, index=True
+    )
+
+    profile: Mapped["CustomerProfile"] = relationship("CustomerProfile", back_populates="docs")

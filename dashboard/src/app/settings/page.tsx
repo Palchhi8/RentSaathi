@@ -21,6 +21,10 @@ interface ShopSettings {
   currency: string;
   rate_limit_per_minute: number;
   daily_llm_call_cap: number;
+  verification_required: boolean;
+  deposit_amount: number;
+  id_retention_days: number;
+  rental_terms_text: string;
 }
 
 interface IntegrationStatusData {
@@ -37,6 +41,10 @@ export default function SettingsPage() {
     currency: "INR",
     rate_limit_per_minute: 10,
     daily_llm_call_cap: 500,
+    verification_required: false,
+    deposit_amount: 0,
+    id_retention_days: 30,
+    rental_terms_text: "",
   });
 
   const [integrations, setIntegrations] = useState<IntegrationStatusData | null>(null);
@@ -307,6 +315,85 @@ export default function SettingsPage() {
                           daily_llm_call_cap: parseInt(e.target.value, 10) || 500,
                         })
                       }
+                      className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm text-slate-900"
+                    />
+                  </div>
+                </div>
+
+                {/* Customer Verification & Deposit Settings */}
+                <div className="pt-4 border-t border-slate-200 space-y-4">
+                  <h3 className="text-sm font-bold text-slate-800 uppercase tracking-wide">
+                    Verification, Deposit & Terms
+                  </h3>
+
+                  <label className="flex items-center gap-2.5 text-sm font-medium text-slate-800 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(settingsForm.verification_required)}
+                      onChange={(e) =>
+                        setSettingsForm({
+                          ...settingsForm,
+                          verification_required: e.target.checked,
+                        })
+                      }
+                      className="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                    />
+                    Require customer phone, driving licence, selfie & terms acceptance before booking confirmation
+                  </label>
+
+                  <div className="grid grid-cols-2 gap-4">
+                    <div>
+                      <label className="block text-sm font-medium text-slate-700 mb-1">
+                        Security Deposit ({settingsForm.currency || "INR"})
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        step="50"
+                        value={settingsForm.deposit_amount}
+                        onChange={(e) =>
+                          setSettingsForm({
+                            ...settingsForm,
+                            deposit_amount: parseFloat(e.target.value) || 0,
+                          })
+                        }
+                        className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm text-slate-900"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-sm font-medium text-slate-700 mb-1">
+                        ID Retention Days
+                      </label>
+                      <input
+                        type="number"
+                        min="1"
+                        required
+                        value={settingsForm.id_retention_days}
+                        onChange={(e) =>
+                          setSettingsForm({
+                            ...settingsForm,
+                            id_retention_days: parseInt(e.target.value, 10) || 30,
+                          })
+                        }
+                        className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm text-slate-900"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-sm font-medium text-slate-700 mb-1">
+                      Rental Terms Text (shown to customer before confirmation)
+                    </label>
+                    <textarea
+                      rows={4}
+                      value={settingsForm.rental_terms_text}
+                      onChange={(e) =>
+                        setSettingsForm({
+                          ...settingsForm,
+                          rental_terms_text: e.target.value,
+                        })
+                      }
+                      placeholder="Enter rental rules, helmet requirements, fuel policy, late return charges..."
                       className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm text-slate-900"
                     />
                   </div>

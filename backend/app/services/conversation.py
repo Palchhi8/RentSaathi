@@ -28,6 +28,7 @@ from app.logging_config import booking_log_context
 from app.models import (
     Booking,
     ChatState,
+    CustomerProfile,
     DamageReport,
     Inspection,
     InspectionPhoto,
@@ -37,6 +38,7 @@ from app.models import (
     Setting,
     ToolExecution,
     Vehicle,
+    VerificationDoc,
 )
 from app.routers.settings import get_or_create_settings
 from app.services.bookings import (
@@ -46,6 +48,14 @@ from app.services.bookings import (
     normalize_angle,
 )
 from app.services.owner_chat import link_owner_chat
+from app.services.verification import (
+    evaluate_and_record_licence,
+    get_next_verification_step,
+    get_or_create_customer_profile,
+    is_customer_blocked,
+    is_verification_submitted,
+    save_private_verification_file,
+)
 from app.vision.compare import compare_inspection
 
 logger = logging.getLogger(__name__)
@@ -424,6 +434,131 @@ async def send_owner_comparison_review(
         logger.warning("Failed to send decision buttons to owner: %s", e)
 
 
+# --- Verification Helpers ---
+
+async def _send_verification_step_prompt(
+    db: Session,
+    channel: str,
+    chat_id: str,
+    profile: CustomerProfile,
+    shop_settings: Setting,
+    adapter: Optional[ChannelAdapter],
+    prefix_msg: str = "",
+) -> Dict[str, Any]:
+    """Prompt customer for the next missing verification step using channel UI controls."""
+    next_step = get_next_verification_step(db, profile)
+    profile.verification_step = next_step or "completed"
+    db.commit()
+
+    if next_step == "awaiting_phone":
+        msg = (
+            f"{prefix_msg}Before we confirm your booking, please share your phone number "
+            "using the 'Share Phone Number' button below."
+        )
+        already_sent = False
+        if adapter and hasattr(adapter, "send_contact_request"):
+            already_sent = await adapter.send_contact_request(
+                chat_id=chat_id,
+                text=msg,
+                button_label="📱 Share Phone Number",
+            )
+        return {"type": "verification_prompt", "step": "awaiting_phone", "text": msg, "already_sent": already_sent}
+
+    if next_step == "awaiting_licence":
+        msg = f"{prefix_msg}Thank you! Now please send a clear photo of your driving licence."
+        return {"type": "verification_prompt", "step": "awaiting_licence", "text": msg, "already_sent": False}
+
+    if next_step == "awaiting_selfie":
+        msg = (
+            f"{prefix_msg}Driving licence received! Now please send a selfie photo of yourself "
+            "holding your driving licence."
+        )
+        return {"type": "verification_prompt", "step": "awaiting_selfie", "text": msg, "already_sent": False}
+
+    if next_step == "awaiting_terms":
+        terms = (getattr(shop_settings, "rental_terms_text", "") or "").strip()
+        if not terms:
+            terms = "Please confirm that you accept our rental terms and vehicle care responsibilities."
+        msg = f"{prefix_msg}Please review and accept our Rental Terms to proceed:\n\n{terms}"
+        already_sent = False
+        if adapter:
+            already_sent = await adapter.send_buttons(
+                chat_id=chat_id,
+                text=msg,
+                buttons=[
+                    ("✅ I Accept Terms", "terms:accept"),
+                    ("❌ Decline", "terms:decline"),
+                ],
+            )
+        return {"type": "verification_prompt", "step": "awaiting_terms", "text": msg, "already_sent": already_sent}
+
+    # Verification complete: generate Razorpay payment link if a quoted booking awaits payment
+    quoted = (
+        db.query(Booking)
+        .filter(
+            Booking.customer_channel == channel,
+            Booking.customer_chat_id == chat_id,
+            Booking.status == "quoted",
+        )
+        .order_by(Booking.id.desc())
+        .first()
+    )
+    if quoted:
+        from app.services.payments import create_razorpay_payment_link, razorpay_mode
+
+        if razorpay_mode() != "not_configured":
+            try:
+                pay_res = create_razorpay_payment_link(db, quoted.id)
+                return {
+                    "type": "verification_completed",
+                    "step": "completed",
+                    "text": f"{prefix_msg}✅ Verification and terms recorded!\n\n{pay_res['message']}",
+                    "already_sent": False,
+                }
+            except Exception as e:
+                logger.warning("Could not create post-verification payment link for booking #%s: %s", quoted.id, e)
+
+    return {
+        "type": "verification_completed",
+        "step": "completed",
+        "text": f"{prefix_msg}✅ Verification and rental terms acceptance recorded! We can now proceed with your booking.",
+        "already_sent": False,
+    }
+
+
+def _should_capture_verification_photo(
+    db: Session,
+    channel: str,
+    chat_id: str,
+    shop_settings: Setting,
+) -> Optional[CustomerProfile]:
+    """Return profile if incoming photo should go to KYC verification instead of vehicle inspection."""
+    if not getattr(shop_settings, "verification_required", False):
+        return None
+    profile = (
+        db.query(CustomerProfile)
+        .filter(CustomerProfile.channel == channel, CustomerProfile.chat_id == chat_id)
+        .first()
+    )
+    if not profile or profile.status == "blocked":
+        return None
+    if profile.verification_step in ("awaiting_licence", "awaiting_selfie"):
+        return profile
+    has_quoted = (
+        db.query(Booking)
+        .filter(
+            Booking.customer_channel == channel,
+            Booking.customer_chat_id == chat_id,
+            Booking.status == "quoted",
+        )
+        .first()
+        is not None
+    )
+    if has_quoted and get_next_verification_step(db, profile) in ("awaiting_licence", "awaiting_selfie"):
+        return profile
+    return None
+
+
 # --- Central Incoming Handler ---
 
 async def handle_incoming(
@@ -431,12 +566,14 @@ async def handle_incoming(
     chat_id: str,
     text: Optional[str] = None,
     photo: Optional[Union[str, bytes]] = None,
+    contact_phone: Optional[str] = None,
+    contact_name: Optional[str] = None,
     adapter: Optional[ChannelAdapter] = None,
     db: Optional[Session] = None,
 ) -> Dict[str, Any]:
     """
     Central router for all incoming customer interactions.
-    Handles rate limiting, commands, LLM text turns, and 5-angle inspection photo flows.
+    Handles rate limiting, commands, verification flow, LLM text turns, and 5-angle inspection photo flows.
     """
     session = db or SessionLocal()
     close_session = db is None
@@ -548,12 +685,85 @@ async def handle_incoming(
                 except Exception as e:
                     return {"type": "command", "text": f"Error applying damage charge: {str(e)}"}
 
+            elif cleaned_text in ("/terms_accept", "/terms_decline"):
+                profile = get_or_create_customer_profile(session, channel_clean, chat_id_clean)
+                if cleaned_text == "/terms_accept":
+                    profile.terms_accepted_at = datetime.datetime.utcnow()
+                    profile.terms_accepted_text = getattr(shop_settings, "rental_terms_text", "") or ""
+                    session.commit()
+                    return await _send_verification_step_prompt(
+                        session, channel_clean, chat_id_clean, profile, shop_settings, adapter
+                    )
+                else:
+                    return {
+                        "type": "verification_declined",
+                        "text": "You declined the rental terms. Booking confirmation is paused until terms are accepted.",
+                        "already_sent": False,
+                    }
+
+        # 2b. Shared phone contact message
+        if contact_phone:
+            profile = get_or_create_customer_profile(
+                session, channel_clean, chat_id_clean, full_name=contact_name
+            )
+            profile.phone = str(contact_phone).strip()
+            session.commit()
+            return await _send_verification_step_prompt(
+                session,
+                channel_clean,
+                chat_id_clean,
+                profile,
+                shop_settings,
+                adapter,
+                prefix_msg=f"Phone number ({profile.phone}) saved! ",
+            )
+
         # 3. Photo message handling
         if photo is not None:
             # Check photo quality (resolution & blur)
             is_valid, quality_msg = validate_photo_quality(photo)
             if not is_valid:
                 return {"type": "photo_rejected", "text": quality_msg}
+
+            # Route verification photos (licence / selfie) before vehicle inspection if onboarding is active
+            ver_profile = _should_capture_verification_photo(
+                session, channel_clean, chat_id_clean, shop_settings
+            )
+            if ver_profile is not None:
+                step = get_next_verification_step(session, ver_profile)
+                if step in ("awaiting_licence", "awaiting_selfie"):
+                    kind = "licence" if step == "awaiting_licence" else "selfie"
+                    saved_path = save_private_verification_file(ver_profile.id, kind, photo)
+                    if kind == "licence":
+                        _, payload, flags = evaluate_and_record_licence(
+                            db=session,
+                            profile=ver_profile,
+                            file_path=saved_path,
+                        )
+                        if flags:
+                            notify_owner(
+                                db=session,
+                                kind="verification_flagged",
+                                payload={
+                                    "profile_id": ver_profile.id,
+                                    "chat_id": chat_id_clean,
+                                    "flags": flags,
+                                    "extracted": payload,
+                                },
+                                adapter=adapter,
+                            )
+                    else:
+                        doc = VerificationDoc(
+                            profile_id=ver_profile.id,
+                            kind="selfie",
+                            file_path=saved_path,
+                            extracted_json="{}",
+                        )
+                        session.add(doc)
+                        session.commit()
+                    return await _send_verification_step_prompt(
+                        session, channel_clean, chat_id_clean, ver_profile, shop_settings, adapter
+                    )
 
             # Locate active booking & inspection kind
             target = get_active_inspection_target(session, channel_clean, chat_id_clean)
@@ -741,7 +951,24 @@ async def handle_incoming(
                         "text": return_done_msg,
                     }
 
-        # 4. Handle customer messaging mid-inspection vs standard agent turn
+        # 4. Handle customer terms reply by text if awaiting terms acceptance
+        if text and getattr(shop_settings, "verification_required", False):
+            profile_check = (
+                session.query(CustomerProfile)
+                .filter(CustomerProfile.channel == channel_clean, CustomerProfile.chat_id == chat_id_clean)
+                .first()
+            )
+            if profile_check and profile_check.verification_step == "awaiting_terms":
+                t_norm = text.strip().lower()
+                if t_norm in ("accept", "i accept", "i accept terms", "agree", "i agree", "yes", "haan", "ok"):
+                    profile_check.terms_accepted_at = datetime.datetime.utcnow()
+                    profile_check.terms_accepted_text = getattr(shop_settings, "rental_terms_text", "") or ""
+                    session.commit()
+                    return await _send_verification_step_prompt(
+                        session, channel_clean, chat_id_clean, profile_check, shop_settings, adapter
+                    )
+
+        # 4b. Handle customer messaging mid-inspection vs standard agent turn
         if text:
             target = get_active_inspection_target(session, channel_clean, chat_id_clean)
             if target:
@@ -792,6 +1019,32 @@ async def handle_incoming(
                 db=session,
                 adapter=adapter,
             )
+
+            # If verification was just triggered (e.g. awaiting_phone), prompt with channel contact button
+            if getattr(shop_settings, "verification_required", False):
+                profile_after = (
+                    session.query(CustomerProfile)
+                    .filter(CustomerProfile.channel == channel_clean, CustomerProfile.chat_id == chat_id_clean)
+                    .first()
+                )
+                if (
+                    profile_after
+                    and profile_after.status != "blocked"
+                    and profile_after.verification_step == "awaiting_phone"
+                    and adapter
+                    and hasattr(adapter, "send_contact_request")
+                ):
+                    if reply_text:
+                        await adapter.send_text(chat_id=chat_id_clean, text=reply_text)
+                    ver_prompt = await _send_verification_step_prompt(
+                        session, channel_clean, chat_id_clean, profile_after, shop_settings, adapter
+                    )
+                    return {
+                        "type": "agent_turn",
+                        "text": f"{reply_text}\n\n{ver_prompt['text']}".strip(),
+                        "already_sent": True,
+                    }
+
             return {"type": "agent_turn", "text": reply_text}
 
         return {"type": "empty", "text": ""}
