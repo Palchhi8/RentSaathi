@@ -721,6 +721,7 @@ async def handle_incoming(
                                 chat_id=chat_id_clean,
                                 reason=f"Mid-inspection issue on Booking #{booking.id}: {text.strip()}",
                                 suggested_reply="",
+                                adapter=adapter,
                             )
                             return {
                                 "type": "mid_inspection_escalated",

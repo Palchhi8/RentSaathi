@@ -64,6 +64,7 @@ def _execute_tool(
     channel: str,
     chat_id: str,
     db: Session,
+    adapter: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Execute a tool with defensive argument routing and error handling."""
     try:
@@ -102,6 +103,7 @@ def _execute_tool(
                 chat_id=chat_id,
                 reason=str(args.get("reason", "Customer inquiry")),
                 suggested_reply=str(args.get("suggested_reply", "")),
+                adapter=adapter,
             )
         else:
             return {"error": f"Unknown tool name '{name}'."}
@@ -397,6 +399,7 @@ def run_turn(
                             channel=channel_clean,
                             chat_id=chat_id_clean,
                             db=session,
+                            adapter=adapter,
                         )
 
                     # Add tool interaction to message list for the next turn in the loop

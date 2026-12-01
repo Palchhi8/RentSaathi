@@ -188,8 +188,11 @@ def tool_escalate_to_owner(
     chat_id: str,
     reason: str,
     suggested_reply: str,
+    adapter: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Escalate discounts, complaints, damage arguments, or complex requests to the owner."""
+    from app.services.conversation import notify_owner
+
     payload = {
         "channel": channel,
         "chat_id": chat_id,
@@ -197,14 +200,12 @@ def tool_escalate_to_owner(
         "suggested_reply": suggested_reply,
         "timestamp": datetime.datetime.utcnow().isoformat(),
     }
-    notif = OwnerNotification(
+    notif = notify_owner(
+        db=db,
         kind="escalation",
-        payload_json=json.dumps(payload),
-        delivered=False,
+        payload=payload,
+        adapter=adapter,
     )
-    db.add(notif)
-    db.commit()
-    db.refresh(notif)
 
     return {
         "status": "escalated",

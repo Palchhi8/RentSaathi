@@ -4,6 +4,8 @@ import logging
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
+from app.channels.telegram import TelegramAdapter
+from app.config import settings
 from app.db import get_db
 from app.services.payments import process_razorpay_webhook, verify_razorpay_signature
 
@@ -43,5 +45,6 @@ async def razorpay_webhook(
         )
 
     # 3. Process webhook event idempotently
-    result = process_razorpay_webhook(db=db, payload=payload)
+    adapter = TelegramAdapter() if settings.telegram_bot_token else None
+    result = process_razorpay_webhook(db=db, payload=payload, adapter=adapter)
     return result
