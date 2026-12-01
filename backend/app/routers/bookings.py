@@ -135,20 +135,81 @@ def list_bookings(
     return query.order_by(Booking.id.desc()).all()
 
 
-@router.get("/bookings/{booking_id}", response_model=BookingResponse)
+@router.get("/bookings/{booking_id}")
 def get_booking(
     booking_id: int,
     db: Session = Depends(get_db),
     _owner: Owner = Depends(get_current_owner),
 ):
-    """Retrieve booking by ID (owner only)."""
+    """Retrieve detailed booking info including inspections, photos, damage report, and vehicle (owner only)."""
     booking = db.query(Booking).filter(Booking.id == booking_id).first()
     if not booking:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Booking #{booking_id} not found",
         )
-    return booking
+
+    import json
+    import os
+
+    pickup_photos = {}
+    return_photos = {}
+    for insp in booking.inspections:
+        target_map = pickup_photos if insp.kind == "pickup" else return_photos
+        for photo in insp.photos:
+            # Expose relative path under uploads/
+            norm = os.path.normpath(photo.file_path).replace("\\", "/")
+            if "uploads/" in norm:
+                rel = norm.split("uploads/", 1)[1]
+            else:
+                rel = f"{booking.id}/{insp.kind}/{photo.angle}.jpg"
+            target_map[photo.angle] = rel
+
+    report_data = None
+    if booking.damage_report:
+        try:
+            findings = json.loads(booking.damage_report.findings_json)
+        except Exception:
+            findings = []
+        # Normalize highlight paths to relative /files/... paths
+        for f in findings:
+            hp = f.get("highlight_path")
+            if hp:
+                hp_norm = hp.replace("\\", "/")
+                if "uploads/" in hp_norm:
+                    f["highlight_rel_path"] = hp_norm.split("uploads/", 1)[1]
+                else:
+                    f["highlight_rel_path"] = f"{booking.id}/report/highlight_{f.get('angle')}.jpg"
+
+        report_data = {
+            "id": booking.damage_report.id,
+            "confidence": booking.damage_report.confidence,
+            "owner_decision": booking.damage_report.owner_decision,
+            "damage_charge": booking.damage_report.damage_charge,
+            "findings": findings,
+            "created_at": booking.damage_report.created_at,
+        }
+
+    return {
+        "id": booking.id,
+        "vehicle_id": booking.vehicle_id,
+        "vehicle_name": booking.vehicle.name if booking.vehicle else "Unknown Vehicle",
+        "vehicle_type": booking.vehicle.type if booking.vehicle else "scooter",
+        "price_per_day": booking.vehicle.price_per_day if booking.vehicle else 0.0,
+        "customer_name": booking.customer_name,
+        "customer_channel": booking.customer_channel,
+        "customer_chat_id": booking.customer_chat_id,
+        "start_date": booking.start_date,
+        "end_date": booking.end_date,
+        "total_amount": booking.total_amount,
+        "advance_amount": booking.advance_amount,
+        "status": booking.status,
+        "report_token": booking.report_token,
+        "created_at": booking.created_at,
+        "pickup_photos": pickup_photos,
+        "return_photos": return_photos,
+        "damage_report": report_data,
+    }
 
 
 @router.post("/bookings/{booking_id}/cancel", response_model=BookingResponse)

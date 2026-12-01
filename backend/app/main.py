@@ -6,7 +6,17 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
 from app.db import init_db
-from app.routers import auth, bookings, inspections, owner, public, settings as settings_router, vehicles, webhooks
+from app.routers import (
+    auth,
+    bookings,
+    inspections,
+    integrations,
+    owner,
+    public,
+    settings as settings_router,
+    vehicles,
+    webhooks,
+)
 from app.services.payments import razorpay_mode
 
 logger = logging.getLogger("rentsaathi_api")
@@ -57,6 +67,7 @@ app.include_router(vehicles.router)
 app.include_router(bookings.router)
 app.include_router(inspections.router)
 app.include_router(webhooks.router)
+app.include_router(integrations.router)
 
 
 @app.get("/health", tags=["health"])

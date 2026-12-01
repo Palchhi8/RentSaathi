@@ -50,3 +50,8 @@ backend/uploads/
 *.db
 *.sqlite
 *.sqlite3
+
+# Next.js dashboard build & dependencies
+dashboard/node_modules/
+dashboard/.next/
+dashboard/.env*.local
