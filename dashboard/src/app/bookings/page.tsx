@@ -2,6 +2,7 @@
 
 import React, { useEffect, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import DashboardShell from "@/components/DashboardShell";
 import {
   CalendarDays,
@@ -53,36 +54,49 @@ const STATUS_BADGE_MAP: Record<string, string> = {
 };
 
 export default function BookingsPage() {
+  const router = useRouter();
   const [bookings, setBookings] = useState<Booking[]>([]);
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string>("");
 
-  const fetchBookings = async (filter: string) => {
-    setLoading(true);
-    setError("");
-    try {
-      const qs = filter && filter !== "all" ? `?status=${encodeURIComponent(filter)}` : "";
-      const res = await fetch(`/api/backend/bookings${qs}`);
-      if (res.status === 401) {
-        window.location.href = "/login";
-        return;
-      }
-      if (!res.ok) {
-        throw new Error("Failed to fetch bookings");
-      }
-      const data = await res.json();
-      setBookings(data);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Error loading bookings.");
-    } finally {
-      setLoading(false);
-    }
-  };
-
   useEffect(() => {
-    fetchBookings(statusFilter);
-  }, [statusFilter]);
+    let cancelled = false;
+    async function load() {
+      try {
+        const qs =
+          statusFilter && statusFilter !== "all"
+            ? `?status=${encodeURIComponent(statusFilter)}`
+            : "";
+        const res = await fetch(`/api/backend/bookings${qs}`);
+        if (cancelled) return;
+        if (res.status === 401) {
+          router.push("/login");
+          return;
+        }
+        if (!res.ok) {
+          throw new Error("Failed to fetch bookings");
+        }
+        const data = await res.json();
+        if (!cancelled) {
+          setError("");
+          setBookings(data);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : "Error loading bookings.");
+        }
+      } finally {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      }
+    }
+    void load();
+    return () => {
+      cancelled = true;
+    };
+  }, [statusFilter, router]);
 
   return (
     <DashboardShell>

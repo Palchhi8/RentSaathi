@@ -28,7 +28,7 @@ export async function POST(req: NextRequest) {
     });
 
     return response;
-  } catch (error) {
+  } catch {
     return NextResponse.json(
       { error: "Could not connect to backend server." },
       { status: 500 }

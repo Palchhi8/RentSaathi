@@ -1,6 +1,7 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
 import DashboardShell from "@/components/DashboardShell";
 import {
   AlertCircle,
@@ -48,40 +49,54 @@ export default function SettingsPage() {
   const [linkCode, setLinkCode] = useState<string>("");
   const [generatingCode, setGeneratingCode] = useState(false);
 
+  const router = useRouter();
+
   // Test Action Feedback
   const [testResults, setTestResults] = useState<Record<string, { success: boolean; message: string }>>({});
   const [testingKey, setTestingKey] = useState<string>("");
 
-  const fetchAll = async () => {
-    setLoading(true);
-    setError("");
+  const loadSettingsState = useCallback(async () => {
     try {
       const [sRes, iRes] = await Promise.all([
         fetch("/api/backend/settings"),
         fetch("/api/backend/integrations/status"),
       ]);
       if (sRes.status === 401) {
-        window.location.href = "/login";
-        return;
+        return { unauthorized: true as const };
       }
       if (!sRes.ok) throw new Error("Failed to load settings");
       const sData = await sRes.json();
-      setSettingsForm(sData);
-
-      if (iRes.ok) {
-        const iData = await iRes.json();
-        setIntegrations(iData);
-      }
+      const iData = iRes.ok ? await iRes.json() : null;
+      return { unauthorized: false as const, sData, iData };
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Error loading settings");
-    } finally {
-      setLoading(false);
+      return {
+        unauthorized: false as const,
+        error: err instanceof Error ? err.message : "Error loading settings",
+      };
     }
-  };
+  }, []);
 
   useEffect(() => {
-    fetchAll();
-  }, []);
+    let cancelled = false;
+    void loadSettingsState().then((result) => {
+      if (cancelled) return;
+      if (result.unauthorized) {
+        router.push("/login");
+        return;
+      }
+      if ("error" in result && result.error) {
+        setError(result.error);
+      } else if ("sData" in result) {
+        setError("");
+        setSettingsForm(result.sData);
+        if (result.iData) setIntegrations(result.iData);
+      }
+      setLoading(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [loadSettingsState, router]);
 
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -136,7 +151,7 @@ export default function SettingsPage() {
           message: data.message || "Completed.",
         },
       }));
-    } catch (err) {
+    } catch {
       setTestResults((prev) => ({
         ...prev,
         [service]: {

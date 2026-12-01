@@ -1,7 +1,8 @@
 "use client";
 
-import React, { Suspense, useEffect, useState, use } from "react";
+import React, { Suspense, useCallback, useEffect, useState, use } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import DashboardShell from "@/components/DashboardShell";
 import {
   AlertCircle,
@@ -72,6 +73,7 @@ function BookingDetailContent({
 }) {
   const resolvedParams = use(params);
   const bookingId = resolvedParams.id;
+  const router = useRouter();
 
   const [booking, setBooking] = useState<BookingDetail | null>(null);
   const [loading, setLoading] = useState(true);
@@ -81,34 +83,59 @@ function BookingDetailContent({
   const [submittingDecision, setSubmittingDecision] = useState(false);
   const [decisionMessage, setDecisionMessage] = useState("");
 
-  const fetchBooking = async () => {
-    setLoading(true);
-    setError("");
+  const loadBookingState = useCallback(async () => {
     try {
       const res = await fetch(`/api/backend/bookings/${bookingId}`);
       if (res.status === 401) {
-        window.location.href = "/login";
-        return;
+        return { unauthorized: true as const };
       }
       if (!res.ok) {
         const d = await res.json().catch(() => ({}));
         throw new Error(d.detail || "Booking not found");
       }
       const data: BookingDetail = await res.json();
-      setBooking(data);
-      if (data.damage_report) {
-        setDamageChargeInput(String(data.damage_report.damage_charge || 0));
-      }
+      return { unauthorized: false as const, data };
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load booking.");
-    } finally {
-      setLoading(false);
+      return {
+        unauthorized: false as const,
+        error: err instanceof Error ? err.message : "Failed to load booking.",
+      };
     }
-  };
+  }, [bookingId]);
+
+  const applyBookingResult = useCallback(
+    (result: Awaited<ReturnType<typeof loadBookingState>>) => {
+      if (result.unauthorized) {
+        router.push("/login");
+        return;
+      }
+      if ("error" in result && result.error) {
+        setError(result.error);
+      } else if ("data" in result && result.data) {
+        setError("");
+        setBooking(result.data);
+        if (result.data.damage_report) {
+          setDamageChargeInput(String(result.data.damage_report.damage_charge || 0));
+        }
+      }
+      setLoading(false);
+    },
+    [router]
+  );
+
+  const fetchBooking = useCallback(async () => {
+    applyBookingResult(await loadBookingState());
+  }, [applyBookingResult, loadBookingState]);
 
   useEffect(() => {
-    fetchBooking();
-  }, [bookingId]);
+    let cancelled = false;
+    void loadBookingState().then((result) => {
+      if (!cancelled) applyBookingResult(result);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [loadBookingState, applyBookingResult]);
 
   const handleDecision = async (decision: "confirmed" | "dismissed") => {
     if (!booking?.damage_report) return;

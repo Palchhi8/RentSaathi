@@ -1,6 +1,7 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
 import DashboardShell from "@/components/DashboardShell";
 import {
   AlertCircle,
@@ -46,48 +47,70 @@ export default function FleetPage() {
   const [priceInput, setPriceInput] = useState("500");
   const [saving, setSaving] = useState(false);
 
-  // Calendar range (14 days starting today) computed on client mount
+  const router = useRouter();
+
+  // Calendar range (14 days starting today) computed on client after data load
   const [calendarDays, setCalendarDays] = useState<string[]>([]);
 
-  useEffect(() => {
-    const days = Array.from({ length: 14 }, (_, i) => {
-      const d = new Date();
-      d.setDate(d.getDate() + i);
-      return d.toISOString().split("T")[0];
-    });
-    setCalendarDays(days);
-  }, []);
-
-  const fetchData = async () => {
-    setLoading(true);
-    setError("");
+  const loadFleetState = useCallback(async () => {
     try {
       const [vRes, bRes] = await Promise.all([
         fetch("/api/backend/vehicles"),
         fetch("/api/backend/bookings"),
       ]);
       if (vRes.status === 401 || bRes.status === 401) {
-        window.location.href = "/login";
-        return;
+        return { unauthorized: true as const };
       }
       if (!vRes.ok) throw new Error("Failed to fetch vehicles");
       const vData = await vRes.json();
-      setVehicles(vData);
-
-      if (bRes.ok) {
-        const bData = await bRes.json();
-        setBookings(bData);
-      }
+      const bData = bRes.ok ? await bRes.json() : null;
+      return { unauthorized: false as const, vData, bData };
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Error loading fleet data");
-    } finally {
-      setLoading(false);
+      return {
+        unauthorized: false as const,
+        error: err instanceof Error ? err.message : "Error loading fleet data",
+      };
     }
-  };
+  }, []);
+
+  const applyFleetResult = useCallback(
+    (result: Awaited<ReturnType<typeof loadFleetState>>) => {
+      if (result.unauthorized) {
+        router.push("/login");
+        return;
+      }
+      if ("error" in result && result.error) {
+        setError(result.error);
+      } else if ("vData" in result) {
+        setError("");
+        setCalendarDays(
+          Array.from({ length: 14 }, (_, i) => {
+            const d = new Date();
+            d.setDate(d.getDate() + i);
+            return d.toISOString().split("T")[0];
+          })
+        );
+        setVehicles(result.vData);
+        if (result.bData) setBookings(result.bData);
+      }
+      setLoading(false);
+    },
+    [router]
+  );
+
+  const fetchData = useCallback(async () => {
+    applyFleetResult(await loadFleetState());
+  }, [applyFleetResult, loadFleetState]);
 
   useEffect(() => {
-    fetchData();
-  }, []);
+    let cancelled = false;
+    void loadFleetState().then((result) => {
+      if (!cancelled) applyFleetResult(result);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [loadFleetState, applyFleetResult]);
 
   const openAddForm = () => {
     setEditingVehicle(null);
