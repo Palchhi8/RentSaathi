@@ -43,7 +43,12 @@ from app.services.reports import apply_owner_decision
 
 
 @pytest.fixture
-def payments_env():
+def payments_env(monkeypatch):
+    temp_dir = tempfile.mkdtemp()
+    monkeypatch.setattr("app.services.invoice.UPLOAD_ROOT", temp_dir)
+    monkeypatch.setattr("app.services.conversation.UPLOAD_ROOT", temp_dir)
+    monkeypatch.setattr("app.routers.inspections.UPLOAD_ROOT", temp_dir)
+
     test_engine = create_engine(
         "sqlite:///:memory:",
         connect_args={"check_same_thread": False},
@@ -76,7 +81,6 @@ def payments_env():
     session.commit()
 
     client = TestClient(app)
-    temp_dir = tempfile.mkdtemp()
 
     yield session, client, owner, vehicle, temp_dir
 
@@ -365,7 +369,8 @@ def test_apply_owner_decision_dismiss_and_confirm(payments_env):
     assert report.damage_charge == 750.0
 
     # Verify invoice PDF exists on disk
-    invoice_path = os.path.join(os.path.abspath("uploads"), str(booking.id), "invoice.pdf")
+    temp_dir = payments_env[4]
+    invoice_path = os.path.join(temp_dir, str(booking.id), "invoice.pdf")
     assert os.path.exists(invoice_path)
 
 
@@ -463,6 +468,7 @@ def test_full_rental_lifecycle_to_closed(payments_env):
     assert rep.damage_charge == 500.0
 
     # Verify invoice PDF exists and is non-empty
-    inv_path = os.path.join(os.path.abspath("uploads"), str(booking.id), "invoice.pdf")
+    temp_dir = payments_env[4]
+    inv_path = os.path.join(temp_dir, str(booking.id), "invoice.pdf")
     assert os.path.exists(inv_path)
     assert os.path.getsize(inv_path) > 1000

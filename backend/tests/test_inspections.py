@@ -4,6 +4,7 @@ import io
 import json
 import os
 import shutil
+import tempfile
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
@@ -24,7 +25,15 @@ from app.services.bookings import (
 
 
 @pytest.fixture
-def test_setup():
+def test_setup(monkeypatch):
+    temp_base = tempfile.mkdtemp()
+    temp_upload_dir = os.path.join(temp_base, "uploads")
+    os.makedirs(temp_upload_dir, exist_ok=True)
+    monkeypatch.chdir(temp_base)
+    monkeypatch.setattr("app.routers.inspections.UPLOAD_ROOT", temp_upload_dir)
+    monkeypatch.setattr("app.services.conversation.UPLOAD_ROOT", temp_upload_dir)
+    monkeypatch.setattr("app.services.invoice.UPLOAD_ROOT", temp_upload_dir)
+
     test_engine = create_engine(
         "sqlite:///:memory:",
         connect_args={"check_same_thread": False},
@@ -65,9 +74,9 @@ def test_setup():
     app.dependency_overrides.clear()
     Base.metadata.drop_all(bind=test_engine)
 
-    # Clean up test uploads directory if created
-    if os.path.exists("uploads"):
-        shutil.rmtree("uploads", ignore_errors=True)
+    # Clean up isolated temporary uploads directory
+    monkeypatch.undo()
+    shutil.rmtree(temp_base, ignore_errors=True)
 
 
 def _create_dummy_image_bytes(color=(100, 150, 200)) -> bytes:
