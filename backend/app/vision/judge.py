@@ -101,9 +101,10 @@ def _call_gemini_vision(before_path: str, after_path: str, angle: str, prompt: s
                 contents=contents,
             )
         except Exception as primary_err:
-            err_str = str(primary_err)
-            if any(code in err_str for code in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED")) and primary_model != "gemini-2.5-flash-lite":
-                logger.warning("Vision model %s hit transient error (%s); retrying with gemini-2.5-flash-lite", primary_model, err_str[:120])
+            err_lower = str(primary_err).lower()
+            transient_tokens = ("503", "504", "429", "unavailable", "deadline_exceeded", "resource_exhausted", "timeout", "timed out")
+            if any(tok in err_lower for tok in transient_tokens) and primary_model != "gemini-2.5-flash-lite":
+                logger.warning("Vision model %s hit transient error (%s); retrying with gemini-2.5-flash-lite", primary_model, str(primary_err)[:120])
                 response = client.models.generate_content(
                     model="gemini-2.5-flash-lite",
                     contents=contents,
