@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 
 from app.channels.base import ChannelAdapter
 from app.config import settings
+from app.logging_config import booking_log_context
 from app.models import Booking
 from app.services.bookings import move
 
@@ -45,64 +46,66 @@ def create_razorpay_payment_link(db: Session, booking_id: int) -> Dict[str, Any]
     Create a Razorpay payment link for the booking's advance amount.
     Enforces honest mode detection and clear error reporting when unconfigured.
     """
-    mode = razorpay_mode()
-    if mode == "not_configured":
-        raise ValueError("Razorpay payment integration is not configured. Missing valid API keys.")
+    with booking_log_context(booking_id):
+        mode = razorpay_mode()
+        if mode == "not_configured":
+            raise ValueError("Razorpay payment integration is not configured. Missing valid API keys.")
 
-    booking = db.query(Booking).filter(Booking.id == booking_id).first()
-    if not booking:
-        raise ValueError(f"Booking #{booking_id} not found.")
+        booking = db.query(Booking).filter(Booking.id == booking_id).first()
+        if not booking:
+            raise ValueError(f"Booking #{booking_id} not found.")
 
-    if not settings.razorpay_key_secret:
-        raise ValueError("Razorpay key secret is not configured.")
+        if not settings.razorpay_key_secret:
+            raise ValueError("Razorpay key secret is not configured.")
 
-    client = razorpay.Client(auth=(settings.razorpay_key_id, settings.razorpay_key_secret))
+        client = razorpay.Client(auth=(settings.razorpay_key_id, settings.razorpay_key_secret))
 
-    # Advance amount in paise
-    amount_paise = int(round(booking.advance_amount * 100))
+        # Advance amount in paise
+        amount_paise = int(round(booking.advance_amount * 100))
 
-    data = {
-        "amount": amount_paise,
-        "currency": "INR",
-        "accept_partial": False,
-        "description": f"Advance payment for RentSaathi Booking #{booking.id}",
-        "customer": {
-            "name": booking.customer_name or "Customer",
-        },
-        "notes": {
-            "booking_id": str(booking.id),
-            "channel": booking.customer_channel,
-            "chat_id": booking.customer_chat_id,
-        },
-    }
+        data = {
+            "amount": amount_paise,
+            "currency": "INR",
+            "accept_partial": False,
+            "description": f"Advance payment for RentSaathi Booking #{booking.id}",
+            "customer": {
+                "name": booking.customer_name or "Customer",
+            },
+            "notes": {
+                "booking_id": str(booking.id),
+                "channel": booking.customer_channel,
+                "chat_id": booking.customer_chat_id,
+            },
+        }
 
-    try:
-        link_res = client.payment_link.create(data)
-        payment_url = link_res.get("short_url") or link_res.get("url") or f"https://rzp.io/i/{link_res.get('id')}"
-    except Exception as e:
-        logger.exception("Failed to create Razorpay payment link for booking %s: %s", booking_id, e)
-        raise RuntimeError(f"Razorpay API error: {str(e)}")
+        try:
+            link_res = client.payment_link.create(data)
+            payment_url = link_res.get("short_url") or link_res.get("url") or f"https://rzp.io/i/{link_res.get('id')}"
+            logger.info("Created Razorpay payment link in mode=%s", mode)
+        except Exception as e:
+            logger.exception("Failed to create Razorpay payment link: %s", e)
+            raise RuntimeError(f"Razorpay API error: {str(e)}")
 
-    if mode == "test":
-        message = (
-            f"[TEST MODE - No real money will be charged]\n"
-            f"Please complete your advance payment of ₹{booking.advance_amount:.2f} to confirm Booking #{booking.id}:\n"
-            f"{payment_url}"
-        )
-    else:
-        message = (
-            f"Please complete your advance payment of ₹{booking.advance_amount:.2f} to confirm Booking #{booking.id}:\n"
-            f"{payment_url}"
-        )
+        if mode == "test":
+            message = (
+                f"[TEST MODE - No real money will be charged]\n"
+                f"Please complete your advance payment of ₹{booking.advance_amount:.2f} to confirm Booking #{booking.id}:\n"
+                f"{payment_url}"
+            )
+        else:
+            message = (
+                f"Please complete your advance payment of ₹{booking.advance_amount:.2f} to confirm Booking #{booking.id}:\n"
+                f"{payment_url}"
+            )
 
-    return {
-        "status": "success",
-        "mode": mode,
-        "booking_id": booking.id,
-        "amount": booking.advance_amount,
-        "payment_url": payment_url,
-        "message": message,
-    }
+        return {
+            "status": "success",
+            "mode": mode,
+            "booking_id": booking.id,
+            "amount": booking.advance_amount,
+            "payment_url": payment_url,
+            "message": message,
+        }
 
 
 def verify_razorpay_signature(body_bytes: bytes, signature: str) -> bool:
@@ -139,21 +142,24 @@ def process_razorpay_webhook(
 
     # Extract booking_id from notes or description
     booking_id = None
+    inner_payload = payload.get("payload") or {}
 
     # Check payment_link entity notes
-    p_link = payload.get("payload", {}).get("payment_link", {}).get("entity", {})
-    if p_link and p_link.get("notes", {}).get("booking_id"):
+    p_link = (inner_payload.get("payment_link") or {}).get("entity") or {}
+    p_link_notes = p_link.get("notes") or {}
+    if p_link_notes.get("booking_id"):
         try:
-            booking_id = int(p_link["notes"]["booking_id"])
+            booking_id = int(p_link_notes["booking_id"])
         except (ValueError, TypeError):
             pass
 
     # Check payment entity notes
+    payment = (inner_payload.get("payment") or {}).get("entity") or {}
     if not booking_id:
-        payment = payload.get("payload", {}).get("payment", {}).get("entity", {})
-        if payment and payment.get("notes", {}).get("booking_id"):
+        payment_notes = payment.get("notes") or {}
+        if payment_notes.get("booking_id"):
             try:
-                booking_id = int(payment["notes"]["booking_id"])
+                booking_id = int(payment_notes["booking_id"])
             except (ValueError, TypeError):
                 pass
 
@@ -168,63 +174,65 @@ def process_razorpay_webhook(
         logger.warning("Could not extract booking_id from webhook payload.")
         return {"status": "ignored", "reason": "booking_id_not_found"}
 
-    booking = db.query(Booking).filter(Booking.id == booking_id).first()
-    if not booking:
-        logger.warning("Booking #%s in webhook not found in database.", booking_id)
-        return {"status": "error", "message": f"Booking #{booking_id} not found"}
+    with booking_log_context(booking_id):
+        booking = db.query(Booking).filter(Booking.id == booking_id).first()
+        if not booking:
+            logger.warning("Booking #%s in webhook not found in database.", booking_id)
+            return {"status": "error", "message": f"Booking #{booking_id} not found"}
 
-    # Idempotency check: if already past quoted, ignore duplicate webhook cleanly
-    if booking.status in ("advance_paid", "confirmed", "picked_up", "returned", "under_review", "closed"):
-        logger.info("Duplicate webhook event ignored for Booking #%s (current status: %s)", booking.id, booking.status)
-        return {
-            "status": "already_processed",
-            "booking_id": booking.id,
-            "current_status": booking.status,
-        }
-
-    # Move status: quoted -> advance_paid -> confirmed
-    if booking.status == "inquiry":
-        move(booking, "quoted", db=db)
-    
-    if booking.status == "quoted":
-        move(booking, "advance_paid", db=db)
-        move(booking, "confirmed", db=db)
-        db.commit()
-        db.refresh(booking)
-
-        # Notify customer
-        cust_msg = (
-            f"✅ Payment received! Your Booking #{booking.id} is confirmed.\n\n"
-            f"When you arrive at the shop to pick up your vehicle, please send your 5 pickup inspection photos here."
-        )
-        if adapter and booking.customer_chat_id:
-            try:
-                import asyncio
-                coro = adapter.send_text(booking.customer_chat_id, cust_msg)
-                try:
-                    loop = asyncio.get_running_loop()
-                    loop.create_task(coro)
-                except RuntimeError:
-                    asyncio.run(coro)
-            except Exception as e:
-                logger.warning("Failed to notify customer %s of payment confirmation: %s", booking.customer_chat_id, e)
-
-        # Notify owner
-        notify_owner(
-            db=db,
-            kind="payment_confirmed",
-            payload={
+        # Idempotency check: if already past quoted, ignore duplicate webhook cleanly
+        if booking.status in ("advance_paid", "confirmed", "picked_up", "returned", "under_review", "closed"):
+            logger.info("Duplicate webhook event ignored (current status: %s)", booking.status)
+            return {
+                "status": "already_processed",
                 "booking_id": booking.id,
-                "customer_name": booking.customer_name,
+                "current_status": booking.status,
+            }
+
+        # Move status: quoted -> advance_paid -> confirmed
+        if booking.status == "inquiry":
+            move(booking, "quoted", db=db)
+
+        if booking.status == "quoted":
+            move(booking, "advance_paid", db=db)
+            move(booking, "confirmed", db=db)
+            db.commit()
+            db.refresh(booking)
+            logger.info("Payment confirmed via webhook; booking moved to confirmed.")
+
+            # Notify customer
+            cust_msg = (
+                f"✅ Payment received! Your Booking #{booking.id} is confirmed.\n\n"
+                f"When you arrive at the shop to pick up your vehicle, please send your 5 pickup inspection photos here."
+            )
+            if adapter and booking.customer_chat_id:
+                try:
+                    import asyncio
+                    coro = adapter.send_text(booking.customer_chat_id, cust_msg)
+                    try:
+                        loop = asyncio.get_running_loop()
+                        loop.create_task(coro)
+                    except RuntimeError:
+                        asyncio.run(coro)
+                except Exception as e:
+                    logger.warning("Failed to notify customer %s of payment confirmation: %s", booking.customer_chat_id, e)
+
+            # Notify owner
+            notify_owner(
+                db=db,
+                kind="payment_confirmed",
+                payload={
+                    "booking_id": booking.id,
+                    "customer_name": booking.customer_name,
+                    "advance_amount": booking.advance_amount,
+                },
+                adapter=adapter,
+            )
+
+            return {
+                "status": "confirmed",
+                "booking_id": booking.id,
                 "advance_amount": booking.advance_amount,
-            },
-            adapter=adapter,
-        )
+            }
 
-        return {
-            "status": "confirmed",
-            "booking_id": booking.id,
-            "advance_amount": booking.advance_amount,
-        }
-
-    return {"status": "unhandled_status", "booking_status": booking.status}
+        return {"status": "unhandled_status", "booking_status": booking.status}

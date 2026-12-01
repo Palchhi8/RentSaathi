@@ -1,11 +1,13 @@
 """Main FastAPI application entry point for RentSaathi."""
 from contextlib import asynccontextmanager
 import logging
+import os
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
 from app.db import init_db
+from app.logging_config import configure_logging
 from app.routers import (
     auth,
     bookings,
@@ -19,6 +21,7 @@ from app.routers import (
 )
 from app.services.payments import razorpay_mode
 
+configure_logging()
 logger = logging.getLogger("rentsaathi_api")
 
 
@@ -72,5 +75,36 @@ app.include_router(integrations.router)
 
 @app.get("/health", tags=["health"])
 def health_check():
-    """Health check endpoint."""
-    return {"status": "ok", "app": "RentSaathi"}
+    """Health check endpoint verifying uploads folder and reporting integration modes."""
+    uploads_dir = os.path.abspath("uploads")
+    uploads_ok = False
+    uploads_error = None
+    try:
+        os.makedirs(uploads_dir, exist_ok=True)
+        probe_path = os.path.join(uploads_dir, ".healthcheck")
+        with open(probe_path, "w", encoding="utf-8") as f:
+            f.write("ok")
+        os.remove(probe_path)
+        uploads_ok = True
+    except Exception as e:
+        uploads_error = str(e)
+
+    llm_mode = "live" if settings.llm_api_key else "not_configured"
+    tg_mode = "live" if settings.telegram_bot_token else "not_configured"
+    rzp_mode = razorpay_mode()
+
+    return {
+        "status": "ok" if uploads_ok else "degraded",
+        "app": "RentSaathi",
+        "uploads": {
+            "ok": uploads_ok,
+            "path": uploads_dir,
+            "error": uploads_error,
+        },
+        "integrations": {
+            "llm": llm_mode,
+            "telegram": tg_mode,
+            "razorpay": rzp_mode,
+            "whatsapp": "not_configured",
+        },
+    }

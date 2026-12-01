@@ -5,6 +5,7 @@ Per PROJECT_SPEC.md:
 advance paid, approved damage charge, total due."
 """
 import datetime
+import logging
 import os
 from typing import Optional
 
@@ -14,9 +15,11 @@ from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.platypus import HRFlowable, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 from sqlalchemy.orm import Session
 
+from app.logging_config import booking_log_context
 from app.models import Booking, Setting, Vehicle
 from app.routers.settings import get_or_create_settings
 
+logger = logging.getLogger(__name__)
 UPLOAD_ROOT = os.path.abspath("uploads")
 
 
@@ -202,5 +205,7 @@ def generate_invoice_pdf(
     )
     story.append(Paragraph(footer_text, subtitle_style))
 
-    doc.build(story)
+    with booking_log_context(booking.id):
+        doc.build(story)
+        logger.info("Generated PDF invoice at %s", dest_path)
     return dest_path

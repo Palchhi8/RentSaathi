@@ -11,6 +11,7 @@ from typing import Any, Dict, Optional
 from sqlalchemy.orm import Session
 
 from app.channels.base import ChannelAdapter
+from app.logging_config import booking_log_context
 from app.models import Booking, DamageReport
 from app.services.bookings import move
 from app.services.invoice import generate_invoice_pdf
@@ -43,19 +44,21 @@ def apply_owner_decision(
         raise ValueError(f"Booking #{report.booking_id} not found.")
 
     # Save decision & charge
-    report.owner_decision = clean_dec
-    report.damage_charge = max(0.0, float(damage_charge)) if clean_dec == "confirmed" else 0.0
-    db.commit()
-    db.refresh(report)
-
-    # Generate invoice PDF
-    invoice_path = generate_invoice_pdf(booking, db)
-
-    # When owner decision is saved and invoice exists, move booking to closed
-    if os.path.exists(invoice_path) and booking.status == "under_review":
-        move(booking, "closed", db=db)
+    with booking_log_context(booking.id):
+        report.owner_decision = clean_dec
+        report.damage_charge = max(0.0, float(damage_charge)) if clean_dec == "confirmed" else 0.0
         db.commit()
-        db.refresh(booking)
+        db.refresh(report)
+        logger.info("Owner decision applied (decision=%s, charge=%.2f)", report.owner_decision, report.damage_charge)
+
+        # Generate invoice PDF
+        invoice_path = generate_invoice_pdf(booking, db)
+
+        # When owner decision is saved and invoice exists, move booking to closed
+        if os.path.exists(invoice_path) and booking.status == "under_review":
+            move(booking, "closed", db=db)
+            db.commit()
+            db.refresh(booking)
 
     # Notify customer if channel details are present
     if adapter and booking.customer_chat_id:

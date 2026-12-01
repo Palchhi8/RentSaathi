@@ -4,10 +4,17 @@ Every status change goes through move(booking, new_status).
 Nothing else sets booking.status.
 """
 import datetime
+import logging
+import secrets
 from typing import Dict, List, Optional, Set, Union
 from sqlalchemy.orm import Session
 
+from app.logging_config import booking_log_context
 from app.models import Booking, Inspection, InspectionPhoto, Vehicle
+
+logger = logging.getLogger(__name__)
+
+REPORT_TOKEN_TTL_DAYS = 30
 
 
 # Single source of truth for allowed booking transitions
@@ -109,7 +116,26 @@ def move(booking: Booking, new_status: str, db: Optional[Session] = None) -> Boo
                 )
 
     booking.status = new_status
+    with booking_log_context(getattr(booking, "id", None)):
+        logger.info("Booking status transitioned: %s -> %s", current_status, new_status)
     return booking
+
+
+def is_report_token_expired(booking: Booking, ttl_days: int = REPORT_TOKEN_TTL_DAYS) -> bool:
+    """Check whether a booking's public report token has expired."""
+    created = getattr(booking, "created_at", None)
+    if created is None:
+        return False
+    return created < (datetime.datetime.utcnow() - datetime.timedelta(days=ttl_days))
+
+
+def is_report_token_valid(booking: Booking, token: Optional[str]) -> bool:
+    """Verify report token match and check expiration."""
+    if not token or not getattr(booking, "report_token", None):
+        return False
+    if not secrets.compare_digest(booking.report_token, token.strip()):
+        return False
+    return not is_report_token_expired(booking)
 
 
 def _ensure_date(d: Union[datetime.date, datetime.datetime, str]) -> datetime.date:

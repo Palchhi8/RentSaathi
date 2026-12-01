@@ -17,8 +17,10 @@ import numpy as np
 from sqlalchemy.orm import Session
 
 from app.agent.loop import run_turn
+from app.agent.tools import tool_escalate_to_owner
 from app.channels.base import ChannelAdapter
 from app.db import SessionLocal
+from app.logging_config import booking_log_context
 from app.models import (
     Booking,
     DamageReport,
@@ -312,31 +314,34 @@ def notify_owner(
     """
     owner = db.query(Owner).first()
     owner_chat_id = owner.telegram_chat_id if owner else None
+    bid = payload.get("booking_id") if isinstance(payload, dict) else None
 
-    delivered = False
-    if owner_chat_id and adapter is not None:
-        try:
-            text = format_owner_notification(kind, payload)
-            coro = adapter.send_text(chat_id=str(owner_chat_id), text=text)
+    with booking_log_context(int(bid) if isinstance(bid, (int, str)) and str(bid).isdigit() else None):
+        delivered = False
+        if owner_chat_id and adapter is not None:
             try:
-                loop = asyncio.get_running_loop()
-                loop.create_task(coro)
-                delivered = True
-            except RuntimeError:
-                delivered = asyncio.run(coro)
-        except Exception as e:
-            logger.warning("Failed to deliver notification to owner chat %s: %s", owner_chat_id, e)
-            delivered = False
+                text = format_owner_notification(kind, payload)
+                coro = adapter.send_text(chat_id=str(owner_chat_id), text=text)
+                try:
+                    loop = asyncio.get_running_loop()
+                    loop.create_task(coro)
+                    delivered = True
+                except RuntimeError:
+                    delivered = asyncio.run(coro)
+            except Exception as e:
+                logger.warning("Failed to deliver notification to owner chat %s: %s", owner_chat_id, e)
+                delivered = False
 
-    notif = OwnerNotification(
-        kind=kind,
-        payload_json=json.dumps(payload),
-        delivered=delivered,
-    )
-    db.add(notif)
-    db.commit()
-    db.refresh(notif)
-    return notif
+        notif = OwnerNotification(
+            kind=kind,
+            payload_json=json.dumps(payload),
+            delivered=delivered,
+        )
+        db.add(notif)
+        db.commit()
+        db.refresh(notif)
+        logger.info("Owner notification stored (kind=%s, delivered=%s)", kind, delivered)
+        return notif
 
 
 async def send_owner_comparison_review(
@@ -518,128 +523,229 @@ async def handle_incoming(
                 return {"type": "photo_ignored", "text": no_target_msg}
 
             booking, kind = target
-            next_angle = get_next_expected_angle(session, booking.id, kind)
-            if not next_angle:
-                return {
-                    "type": "photo_ignored",
-                    "text": f"All photos for {kind} inspection have already been recorded.",
-                }
-
-            # Save the photo as the next expected angle
-            _, uploaded_count, following_angle = save_inspection_photo_step(
-                db=session,
-                booking=booking,
-                kind=kind,
-                angle=next_angle,
-                photo_data=photo,
-            )
-
-            # If not yet complete, prompt for the following angle
-            if following_angle is not None:
-                next_desc = ANGLE_DISPLAY_NAMES.get(following_angle, following_angle)
-                step_msg = (
-                    f"Photo {uploaded_count} of 5 ({ANGLE_DISPLAY_NAMES.get(next_angle, next_angle)}) received! "
-                    f"Please send Photo {uploaded_count + 1} of 5: {next_desc}."
-                )
-                return {
-                    "type": "inspection_step",
-                    "text": step_msg,
-                    "kind": kind,
-                    "uploaded_count": uploaded_count,
-                    "next_angle": following_angle,
-                }
-
-            # On the 5th photo: finalise
-            if kind == "pickup":
-                move(booking, "picked_up", db=session)
-                session.commit()
-                notify_owner(
-                    db=session,
-                    kind="pickup_completed",
-                    payload={"booking_id": booking.id},
-                    adapter=adapter,
-                )
-                pickup_done_msg = (
-                    "Pickup inspection complete! All 5 photos recorded. Your rental has started. "
-                    "Enjoy your ride in Goa and ride safely! When returning the vehicle, send your return photos here."
-                )
-                return {
-                    "type": "inspection_completed",
-                    "kind": "pickup",
-                    "status": "picked_up",
-                    "text": pickup_done_msg,
-                }
-
-            elif kind == "return":
-                move(booking, "returned", db=session)
-                session.commit()
-
-                # Call comparison pipeline
-                pairs = []
-                for a in REQUIRED_INSPECTION_ANGLES:
-                    p_path = os.path.join(UPLOAD_ROOT, str(booking.id), "pickup", f"{a}.jpg")
-                    r_path = os.path.join(UPLOAD_ROOT, str(booking.id), "return", f"{a}.jpg")
-                    pairs.append((a, p_path, r_path))
-
-                report_dir = os.path.join(UPLOAD_ROOT, str(booking.id), "report")
-                os.makedirs(report_dir, exist_ok=True)
-                compare_res = compare_inspection(pairs, highlight_out_dir=report_dir)
-
-                # Check if retake required by LLM referee
-                retake_angles = [
-                    a["angle"]
-                    for a in compare_res.get("angles", [])
-                    if not a.get("photo_quality_ok", True)
-                ]
-                if retake_angles:
-                    retake_list = ", ".join(retake_angles)
-                    retake_msg = f"Our referee requires clearer photos for: {retake_list}. Please re-send these angles."
+            with booking_log_context(booking.id):
+                next_angle = get_next_expected_angle(session, booking.id, kind)
+                if not next_angle:
                     return {
-                        "type": "retake_required",
-                        "retake_angles": retake_angles,
-                        "text": retake_msg,
+                        "type": "photo_ignored",
+                        "text": f"All photos for {kind} inspection have already been recorded.",
                     }
 
-                # Record damage report and transition to under_review
-                report = DamageReport(
-                    booking_id=booking.id,
-                    findings_json=json.dumps(compare_res.get("angles", [])),
-                    confidence=compare_res.get("overall_confidence", 0.0),
-                    owner_decision="pending",
-                    damage_charge=0.0,
-                )
-                session.add(report)
-                move(booking, "under_review", db=session)
-                session.commit()
-
-                # Notify owner with highlighted photo, description, confidence, and action buttons
-                await send_owner_comparison_review(
+                # Save the photo as the next expected angle
+                _, uploaded_count, following_angle = save_inspection_photo_step(
                     db=session,
                     booking=booking,
-                    report=report,
-                    compare_res=compare_res,
-                    adapter=adapter,
+                    kind=kind,
+                    angle=next_angle,
+                    photo_data=photo,
                 )
+                logger.info("Recorded %s photo (%s): %d/5", kind, next_angle, uploaded_count)
 
-                return_done_msg = (
-                    "Return inspection complete! All 5 photos received. Our AI referee has analyzed the vehicle "
-                    "and submitted the review to the shop owner. We will confirm your rental closure shortly. "
-                    "Thank you for choosing RentSaathi!"
-                )
-                return {
-                    "type": "inspection_completed",
-                    "kind": "return",
-                    "status": "under_review",
-                    "text": return_done_msg,
-                }
+                # If not yet complete, prompt for the following angle
+                if following_angle is not None:
+                    next_desc = ANGLE_DISPLAY_NAMES.get(following_angle, following_angle)
+                    step_msg = (
+                        f"Photo {uploaded_count} of 5 ({ANGLE_DISPLAY_NAMES.get(next_angle, next_angle)}) received! "
+                        f"Please send Photo {uploaded_count + 1} of 5: {next_desc}."
+                    )
+                    return {
+                        "type": "inspection_step",
+                        "text": step_msg,
+                        "kind": kind,
+                        "uploaded_count": uploaded_count,
+                        "next_angle": following_angle,
+                    }
 
-        # 4. Standard text conversation turn (LLM agent with tools)
+                # On the 5th photo: finalise
+                if kind == "pickup":
+                    move(booking, "picked_up", db=session)
+                    session.commit()
+                    notify_owner(
+                        db=session,
+                        kind="pickup_completed",
+                        payload={"booking_id": booking.id},
+                        adapter=adapter,
+                    )
+                    pickup_done_msg = (
+                        "Pickup inspection complete! All 5 photos recorded. Your rental has started. "
+                        "Enjoy your ride in Goa and ride safely! When returning the vehicle, send your return photos here."
+                    )
+                    return {
+                        "type": "inspection_completed",
+                        "kind": "pickup",
+                        "status": "picked_up",
+                        "text": pickup_done_msg,
+                    }
+
+                elif kind == "return":
+                    # Verify all photo files actually exist on disk before comparison
+                    pairs = []
+                    missing_files = []
+                    for a in REQUIRED_INSPECTION_ANGLES:
+                        p_path = os.path.join(UPLOAD_ROOT, str(booking.id), "pickup", f"{a}.jpg")
+                        r_path = os.path.join(UPLOAD_ROOT, str(booking.id), "return", f"{a}.jpg")
+                        if not os.path.exists(p_path) or not os.path.exists(r_path):
+                            missing_files.append(a)
+                        pairs.append((a, p_path, r_path))
+
+                    if missing_files:
+                        # Remove missing return records so customer can re-upload seamlessly
+                        ret_insp = (
+                            session.query(Inspection)
+                            .filter(Inspection.booking_id == booking.id, Inspection.kind == "return")
+                            .first()
+                        )
+                        if ret_insp:
+                            session.query(InspectionPhoto).filter(
+                                InspectionPhoto.inspection_id == ret_insp.id,
+                                InspectionPhoto.angle.in_(missing_files),
+                            ).delete(synchronize_session=False)
+                            session.commit()
+                        missing_list = ", ".join(missing_files)
+                        return {
+                            "type": "retake_required",
+                            "retake_angles": missing_files,
+                            "text": f"Some inspection photos are missing ({missing_list}). Please re-send: {ANGLE_DISPLAY_NAMES.get(missing_files[0], missing_files[0])}.",
+                        }
+
+                    report_dir = os.path.join(UPLOAD_ROOT, str(booking.id), "report")
+                    os.makedirs(report_dir, exist_ok=True)
+                    compare_res = compare_inspection(pairs, highlight_out_dir=report_dir)
+
+                    # Handle vision LLM provider errors or timeouts gracefully
+                    if any(a.get("llm_error") for a in compare_res.get("angles", [])):
+                        logger.error("Vision LLM provider error/timeout during return comparison")
+                        notify_owner(
+                            db=session,
+                            kind="llm_error",
+                            payload={
+                                "booking_id": booking.id,
+                                "channel": channel_clean,
+                                "chat_id": chat_id_clean,
+                                "error": "Vision LLM provider error or timeout during return inspection",
+                            },
+                            adapter=adapter,
+                        )
+                        return {
+                            "type": "llm_error",
+                            "text": (
+                                "Sorry, our AI inspection service is temporarily busy. "
+                                "Please try sending your last photo again in a moment — our shop owner has been notified to help!"
+                            ),
+                        }
+
+                    # Check if retake required by LLM referee
+                    retake_angles = [
+                        a["angle"]
+                        for a in compare_res.get("angles", [])
+                        if not a.get("photo_quality_ok", True)
+                    ]
+                    if retake_angles:
+                        ret_insp = (
+                            session.query(Inspection)
+                            .filter(Inspection.booking_id == booking.id, Inspection.kind == "return")
+                            .first()
+                        )
+                        if ret_insp:
+                            session.query(InspectionPhoto).filter(
+                                InspectionPhoto.inspection_id == ret_insp.id,
+                                InspectionPhoto.angle.in_(retake_angles),
+                            ).delete(synchronize_session=False)
+                            session.commit()
+                        retake_list = ", ".join(retake_angles)
+                        retake_msg = f"Our referee requires clearer photos for: {retake_list}. Please re-send {ANGLE_DISPLAY_NAMES.get(retake_angles[0], retake_angles[0])}."
+                        return {
+                            "type": "retake_required",
+                            "retake_angles": retake_angles,
+                            "text": retake_msg,
+                        }
+
+                    # Now move picked_up -> returned -> under_review
+                    move(booking, "returned", db=session)
+                    session.commit()
+
+                    # Record damage report and transition to under_review
+                    report = DamageReport(
+                        booking_id=booking.id,
+                        findings_json=json.dumps(compare_res.get("angles", [])),
+                        confidence=compare_res.get("overall_confidence", 0.0),
+                        owner_decision="pending",
+                        damage_charge=0.0,
+                    )
+                    session.add(report)
+                    move(booking, "under_review", db=session)
+                    session.commit()
+
+                    # Notify owner with highlighted photo, description, confidence, and action buttons
+                    await send_owner_comparison_review(
+                        db=session,
+                        booking=booking,
+                        report=report,
+                        compare_res=compare_res,
+                        adapter=adapter,
+                    )
+
+                    return_done_msg = (
+                        "Return inspection complete! All 5 photos received. Our AI referee has analyzed the vehicle "
+                        "and submitted the review to the shop owner. We will confirm your rental closure shortly. "
+                        "Thank you for choosing RentSaathi!"
+                    )
+                    return {
+                        "type": "inspection_completed",
+                        "kind": "return",
+                        "status": "under_review",
+                        "text": return_done_msg,
+                    }
+
+        # 4. Handle customer messaging mid-inspection vs standard agent turn
         if text:
+            target = get_active_inspection_target(session, channel_clean, chat_id_clean)
+            if target:
+                booking, kind = target
+                insp_info = get_inspection_status(session, booking.id)[kind]
+                uploaded_count = len(insp_info["uploaded"])
+                missing_angles = insp_info["missing"]
+                if 0 < uploaded_count < 5 and missing_angles:
+                    with booking_log_context(booking.id):
+                        next_angle = missing_angles[0]
+                        next_desc = ANGLE_DISPLAY_NAMES.get(next_angle, next_angle)
+                        lowered = text.strip().lower()
+                        escalation_keywords = (
+                            "discount", "damage", "broken", "accident",
+                            "complaint", "problem", "issue", "scratch", "dent", "owner",
+                        )
+                        if any(w in lowered for w in escalation_keywords):
+                            tool_escalate_to_owner(
+                                db=session,
+                                channel=channel_clean,
+                                chat_id=chat_id_clean,
+                                reason=f"Mid-inspection issue on Booking #{booking.id}: {text.strip()}",
+                                suggested_reply="",
+                            )
+                            return {
+                                "type": "mid_inspection_escalated",
+                                "text": (
+                                    f"I have notified the shop owner about your message. "
+                                    f"Whenever you're ready, we're on Photo {uploaded_count + 1} of 5 ({next_desc}) for your {kind} inspection."
+                                ),
+                            }
+                        logger.info("Customer messaged mid-%s-inspection (%d/5); reminding next angle=%s", kind, uploaded_count, next_angle)
+                        return {
+                            "type": "mid_inspection_reminder",
+                            "kind": kind,
+                            "next_angle": next_angle,
+                            "text": (
+                                f"Your {kind} inspection is in progress ({uploaded_count} of 5 photos received). "
+                                f"Please send Photo {uploaded_count + 1} of 5: {next_desc}."
+                            ),
+                        }
+
             reply_text = run_turn(
                 channel=channel_clean,
                 chat_id=chat_id_clean,
                 user_text=text.strip(),
                 db=session,
+                adapter=adapter,
             )
             return {"type": "agent_turn", "text": reply_text}
 

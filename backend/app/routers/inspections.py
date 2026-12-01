@@ -1,6 +1,7 @@
 """Inspections, photo uploads, and comparison pipeline router."""
 import datetime
 import json
+import logging
 import os
 from typing import Dict, List, Optional
 from fastapi import (
@@ -21,18 +22,22 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.db import get_db
 from app.dependencies import get_current_owner, verify_bot_key
+from app.logging_config import booking_log_context
 from app.models import Booking, DamageReport, Inspection, InspectionPhoto, Owner
 from app.schemas.reports import DecisionRequest, DecisionResponse
 from app.services.auth import decode_access_token
 from app.services.bookings import (
     REQUIRED_INSPECTION_ANGLES,
     get_inspection_status,
+    is_report_token_valid,
     move,
     normalize_angle,
 )
+from app.services.conversation import notify_owner
 from app.services.reports import apply_owner_decision
 from app.vision.compare import compare_inspection
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["inspections"])
 
 UPLOAD_ROOT = os.path.abspath("uploads")
@@ -191,98 +196,124 @@ def compare_booking_inspections(
     If photo_quality_ok is false for any angle, returns which angle needs a retake
     instead of finalising.
     """
-    booking = db.query(Booking).filter(Booking.id == booking_id).first()
-    if not booking:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Booking #{booking_id} not found.",
+    with booking_log_context(booking_id):
+        booking = db.query(Booking).filter(Booking.id == booking_id).first()
+        if not booking:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Booking #{booking_id} not found.",
+            )
+
+        insp_status = get_inspection_status(db, booking_id)
+        if not insp_status["pickup"]["complete"] or not insp_status["return"]["complete"]:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Both pickup and return inspections must be complete. "
+                    f"Missing pickup: {insp_status['pickup']['missing']}, "
+                    f"Missing return: {insp_status['return']['missing']}"
+                ),
+            )
+
+        # Gather photo paths by angle
+        pickup_insp = (
+            db.query(Inspection)
+            .filter(Inspection.booking_id == booking_id, Inspection.kind == "pickup")
+            .first()
+        )
+        return_insp = (
+            db.query(Inspection)
+            .filter(Inspection.booking_id == booking_id, Inspection.kind == "return")
+            .first()
         )
 
-    insp_status = get_inspection_status(db, booking_id)
-    if not insp_status["pickup"]["complete"] or not insp_status["return"]["complete"]:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=(
-                f"Both pickup and return inspections must be complete. "
-                f"Missing pickup: {insp_status['pickup']['missing']}, "
-                f"Missing return: {insp_status['return']['missing']}"
-            ),
+        pickup_map = {normalize_angle(p.angle): p.file_path for p in pickup_insp.photos}
+        return_map = {normalize_angle(p.angle): p.file_path for p in return_insp.photos}
+
+        pairs = []
+        missing_files = []
+        for angle in REQUIRED_INSPECTION_ANGLES:
+            p_path = pickup_map[angle]
+            r_path = return_map[angle]
+            if not os.path.exists(p_path) or not os.path.exists(r_path):
+                missing_files.append(angle)
+            pairs.append((angle, p_path, r_path))
+
+        if missing_files:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Inspection photo files missing on disk for angles: {missing_files}",
+            )
+
+        report_dir = os.path.join(UPLOAD_ROOT, str(booking_id), "report")
+        os.makedirs(report_dir, exist_ok=True)
+
+        # Run vision comparison pipeline
+        compare_res = compare_inspection(pairs, highlight_out_dir=report_dir)
+
+        if any(a.get("llm_error") for a in compare_res["angles"]):
+            logger.error("Vision LLM provider error or timeout during compare endpoint")
+            notify_owner(
+                db=db,
+                kind="llm_error",
+                payload={"booking_id": booking_id, "error": "Vision LLM provider error or timeout"},
+            )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Vision referee temporarily unavailable. Shop owner notified; please retry shortly.",
+            )
+
+        # Check photo quality
+        retake_angles = [
+            a["angle"]
+            for a in compare_res["angles"]
+            if not a.get("photo_quality_ok", True)
+        ]
+        if retake_angles:
+            logger.info("Retake required for angles=%s", retake_angles)
+            return {
+                "status": "retake_required",
+                "message": f"Photo quality insufficient for {len(retake_angles)} angle(s). Retake required.",
+                "retake_angles": retake_angles,
+                "angles": compare_res["angles"],
+            }
+
+        # If photo quality is ok, record DamageReport and move status
+        existing_report = (
+            db.query(DamageReport).filter(DamageReport.booking_id == booking_id).first()
         )
+        findings_json = json.dumps(compare_res["angles"])
 
-    # Gather photo paths by angle
-    pickup_insp = (
-        db.query(Inspection)
-        .filter(Inspection.booking_id == booking_id, Inspection.kind == "pickup")
-        .first()
-    )
-    return_insp = (
-        db.query(Inspection)
-        .filter(Inspection.booking_id == booking_id, Inspection.kind == "return")
-        .first()
-    )
+        if existing_report:
+            existing_report.findings_json = findings_json
+            existing_report.confidence = compare_res["overall_confidence"]
+            existing_report.owner_decision = "pending"
+            report = existing_report
+        else:
+            report = DamageReport(
+                booking_id=booking_id,
+                findings_json=findings_json,
+                confidence=compare_res["overall_confidence"],
+                owner_decision="pending",
+                damage_charge=0.0,
+            )
+            db.add(report)
 
-    pickup_map = {normalize_angle(p.angle): p.file_path for p in pickup_insp.photos}
-    return_map = {normalize_angle(p.angle): p.file_path for p in return_insp.photos}
+        # Move booking to under_review via move()
+        move(booking, "under_review", db=db)
+        db.commit()
+        db.refresh(booking)
+        db.refresh(report)
+        logger.info("Comparison completed (damage=%s, confidence=%.2f)", compare_res["overall_new_damage"], compare_res["overall_confidence"])
 
-    pairs = []
-    for angle in REQUIRED_INSPECTION_ANGLES:
-        pairs.append((angle, pickup_map[angle], return_map[angle]))
-
-    report_dir = os.path.join(UPLOAD_ROOT, str(booking_id), "report")
-    os.makedirs(report_dir, exist_ok=True)
-
-    # Run vision comparison pipeline
-    compare_res = compare_inspection(pairs, highlight_out_dir=report_dir)
-
-    # Check photo quality
-    retake_angles = [
-        a["angle"]
-        for a in compare_res["angles"]
-        if not a.get("photo_quality_ok", True)
-    ]
-    if retake_angles:
         return {
-            "status": "retake_required",
-            "message": f"Photo quality insufficient for {len(retake_angles)} angle(s). Retake required.",
-            "retake_angles": retake_angles,
+            "status": "under_review",
+            "booking_id": booking_id,
+            "damage_report_id": report.id,
+            "overall_new_damage": compare_res["overall_new_damage"],
+            "overall_confidence": compare_res["overall_confidence"],
             "angles": compare_res["angles"],
         }
-
-    # If photo quality is ok, record DamageReport and move status
-    existing_report = (
-        db.query(DamageReport).filter(DamageReport.booking_id == booking_id).first()
-    )
-    findings_json = json.dumps(compare_res["angles"])
-
-    if existing_report:
-        existing_report.findings_json = findings_json
-        existing_report.confidence = compare_res["overall_confidence"]
-        existing_report.owner_decision = "pending"
-        report = existing_report
-    else:
-        report = DamageReport(
-            booking_id=booking_id,
-            findings_json=findings_json,
-            confidence=compare_res["overall_confidence"],
-            owner_decision="pending",
-            damage_charge=0.0,
-        )
-        db.add(report)
-
-    # Move booking to under_review via move()
-    move(booking, "under_review", db=db)
-    db.commit()
-    db.refresh(booking)
-    db.refresh(report)
-
-    return {
-        "status": "under_review",
-        "booking_id": booking_id,
-        "damage_report_id": report.id,
-        "overall_new_damage": compare_res["overall_new_damage"],
-        "overall_confidence": compare_res["overall_confidence"],
-        "angles": compare_res["angles"],
-    }
 
 
 @router.post("/reports/{report_id}/decision", response_model=DecisionResponse)
@@ -377,7 +408,7 @@ def serve_upload_file(
     # Check report token if not authorized via owner
     if not is_authorized and token:
         booking = db.query(Booking).filter(Booking.report_token == token.strip()).first()
-        if booking:
+        if booking and is_report_token_valid(booking, token):
             # File must belong to this booking (e.g. uploads/{booking_id}/...)
             rel = os.path.relpath(target_path, UPLOAD_ROOT).replace("\\", "/")
             if rel.startswith(f"{booking.id}/"):

@@ -16,6 +16,7 @@ from app.agent.tools import (
 )
 from app.config import settings
 from app.db import SessionLocal
+from app.logging_config import booking_log_context
 from app.models import DailyLLMUsage, Message, Setting
 from app.routers.settings import get_or_create_settings
 
@@ -32,9 +33,17 @@ class ToolCallResult:
 
 
 class LLMTurnResponse:
-    def __init__(self, text: Optional[str] = None, tool_calls: Optional[List[ToolCallResult]] = None):
+    def __init__(
+        self,
+        text: Optional[str] = None,
+        tool_calls: Optional[List[ToolCallResult]] = None,
+        is_error: bool = False,
+        error_detail: Optional[str] = None,
+    ):
         self.text = text
         self.tool_calls = tool_calls or []
+        self.is_error = is_error
+        self.error_detail = error_detail
 
 
 def _get_daily_usage(db: Session) -> DailyLLMUsage:
@@ -209,7 +218,10 @@ def _call_llm_turn(messages: List[Dict[str, Any]], tools: List[Dict[str, Any]]) 
         from google import genai
         from google.genai import types
 
-        client = genai.Client(api_key=settings.llm_api_key)
+        client = genai.Client(
+            api_key=settings.llm_api_key,
+            http_options=types.HttpOptions(timeout=20000),
+        )
 
         # Convert tool definitions to Gemini types
         function_declarations = []
@@ -255,14 +267,15 @@ def _call_llm_turn(messages: List[Dict[str, Any]], tools: List[Dict[str, Any]]) 
         tool_calls = []
         if response.function_calls:
             for fc in response.function_calls:
-                tool_calls.append(ToolCallResult(name=fc.name, args=dict(fc.args)))
+                args_dict = dict(fc.args) if fc.args else {}
+                tool_calls.append(ToolCallResult(name=fc.name, args=args_dict))
 
         text = response.text if response.text else None
         return LLMTurnResponse(text=text, tool_calls=tool_calls)
 
     except Exception as e:
-        logger.exception("LLM call error: %s", str(e))
-        return LLMTurnResponse(text=f"I encountered a temporary error: {str(e)}")
+        logger.exception("LLM provider call failed or timed out: %s", str(e))
+        return LLMTurnResponse(text=None, is_error=True, error_detail=str(e))
 
 
 def run_turn(
@@ -270,6 +283,7 @@ def run_turn(
     chat_id: str,
     user_text: str,
     db: Optional[Session] = None,
+    adapter: Optional[Any] = None,
 ) -> str:
     """
     Run one conversational turn for (channel, chat_id).
@@ -353,16 +367,37 @@ def run_turn(
 
             llm_response = _call_llm_turn(formatted_messages, TOOL_DEFINITIONS)
 
+            # Handle LLM provider errors or timeouts gracefully
+            if getattr(llm_response, "is_error", False):
+                from app.services.conversation import notify_owner
+                notify_owner(
+                    db=session,
+                    kind="llm_error",
+                    payload={
+                        "channel": channel_clean,
+                        "chat_id": chat_id_clean,
+                        "error": getattr(llm_response, "error_detail", "Unknown LLM error"),
+                    },
+                    adapter=adapter,
+                )
+                reply_text = (
+                    "Sorry, I am having trouble connecting right now. "
+                    "Please try sending your message again in a moment — our shop owner has also been notified to help!"
+                )
+                break
+
             # If model produced tool call(s)
             if llm_response.tool_calls:
                 for tc in llm_response.tool_calls:
-                    tool_res = _execute_tool(
-                        name=tc.name,
-                        args=tc.args,
-                        channel=channel_clean,
-                        chat_id=chat_id_clean,
-                        db=session,
-                    )
+                    bid = tc.args.get("booking_id") if isinstance(tc.args, dict) else None
+                    with booking_log_context(int(bid) if isinstance(bid, (int, str)) and str(bid).isdigit() else None):
+                        tool_res = _execute_tool(
+                            name=tc.name,
+                            args=tc.args,
+                            channel=channel_clean,
+                            chat_id=chat_id_clean,
+                            db=session,
+                        )
 
                     # Add tool interaction to message list for the next turn in the loop
                     formatted_messages.append({

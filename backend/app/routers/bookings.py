@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.db import get_db
 from app.dependencies import get_current_owner, verify_bot_key
+from app.logging_config import booking_log_context
 from app.models import Booking, Owner, Vehicle
 from app.routers.settings import get_or_create_settings
 from app.schemas.bookings import (
@@ -21,6 +22,7 @@ from app.services.bookings import (
     IllegalStatusTransitionError,
     find_available,
     is_available,
+    is_report_token_valid,
     move,
 )
 from app.services.invoice import generate_invoice_pdf
@@ -273,7 +275,7 @@ def get_booking_invoice(
 
     # Check report token if not authorized via owner
     if not is_authorized and token:
-        if booking.report_token == token.strip():
+        if is_report_token_valid(booking, token):
             is_authorized = True
 
     if not is_authorized:
@@ -283,7 +285,8 @@ def get_booking_invoice(
         )
 
     # Generate invoice PDF if it does not already exist
-    invoice_path = generate_invoice_pdf(booking, db)
+    with booking_log_context(booking_id):
+        invoice_path = generate_invoice_pdf(booking, db)
 
     return FileResponse(
         invoice_path,

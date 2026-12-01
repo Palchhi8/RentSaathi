@@ -16,11 +16,9 @@ if backend_dir not in sys.path:
 from app.channels.telegram import TelegramAdapter
 from app.config import settings
 from app.db import init_db
+from app.logging_config import configure_logging
 
-logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    level=logging.INFO,
-)
+configure_logging()
 logger = logging.getLogger("rentsaathi_bot")
 
 

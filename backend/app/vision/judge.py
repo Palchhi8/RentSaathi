@@ -1,9 +1,13 @@
 """Damage referee module using LLM vision."""
 import json
+import logging
+import os
 import re
 from typing import Any, Dict, Optional
 from PIL import Image
 from app.config import settings
+
+logger = logging.getLogger(__name__)
 
 
 REFEREE_PROMPT = (
@@ -68,11 +72,18 @@ def _parse_referee_json(raw_text: str) -> Optional[Dict[str, Any]]:
 
 
 def _call_gemini_vision(before_path: str, after_path: str, angle: str, prompt: str) -> str:
-    """Call Google Gemini vision API."""
+    """Call Google Gemini vision API with explicit request timeout."""
+    if not os.path.exists(before_path) or not os.path.exists(after_path):
+        raise FileNotFoundError(f"Missing inspection photo file for angle={angle}")
+
     # Attempt using google-genai (new SDK)
     try:
         from google import genai
-        client = genai.Client(api_key=settings.llm_api_key)
+        from google.genai import types
+        client = genai.Client(
+            api_key=settings.llm_api_key,
+            http_options=types.HttpOptions(timeout=20000),
+        )
         img_before = Image.open(before_path)
         img_after = Image.open(after_path)
         contents = [
@@ -117,13 +128,25 @@ def judge_pair(before_path: str, after_path: str, angle: str) -> Dict[str, Any]:
         }
 
     raw_response = ""
+    had_provider_error = False
     # First attempt
     try:
         raw_response = _call_gemini_vision(before_path, after_path, angle, REFEREE_PROMPT)
         parsed = _parse_referee_json(raw_response)
         if parsed is not None:
             return parsed
+    except FileNotFoundError as fnf:
+        logger.warning("%s", str(fnf))
+        return {
+            "new_damage": False,
+            "description": str(fnf),
+            "location": "",
+            "confidence": 0.0,
+            "photo_quality_ok": False,
+        }
     except Exception as e:
+        had_provider_error = True
+        logger.warning("Vision LLM call failed for angle=%s: %s", angle, str(e))
         raw_response = f"LLM call exception: {str(e)}"
 
     # Retry once on bad JSON or failure
@@ -137,14 +160,20 @@ def judge_pair(before_path: str, after_path: str, angle: str) -> Dict[str, Any]:
         parsed = _parse_referee_json(retry_response)
         if parsed is not None:
             return parsed
+        had_provider_error = False
     except Exception as e:
+        had_provider_error = True
+        logger.error("Vision LLM retry failed for angle=%s: %s", angle, str(e))
         retry_response = f"Retry exception: {str(e)}"
 
     # Fallback to new_damage=false with error note
-    return {
+    res: Dict[str, Any] = {
         "new_damage": False,
         "description": f"Failed to parse referee response (raw: {raw_response[:200]!r})",
         "location": "",
         "confidence": 0.0,
         "photo_quality_ok": False,
     }
+    if had_provider_error:
+        res["llm_error"] = True
+    return res

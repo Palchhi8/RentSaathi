@@ -6,7 +6,9 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy.orm import Session
 
 from app.db import get_db
+from app.logging_config import booking_log_context
 from app.models import Booking
+from app.services.bookings import is_report_token_expired
 
 router = APIRouter(prefix="/public", tags=["public"])
 
@@ -44,6 +46,13 @@ def get_public_report(token: str, db: Session = Depends(get_db)):
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Public report not found or invalid report token.",
         )
+
+    if is_report_token_expired(booking):
+        with booking_log_context(booking.id):
+            raise HTTPException(
+                status_code=status.HTTP_410_GONE,
+                detail="Public report link has expired.",
+            )
 
     import os
     pickup_photos = {}

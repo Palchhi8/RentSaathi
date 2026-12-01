@@ -55,7 +55,7 @@ def compare_inspection(
             # If highlight fails due to image corruption or OpenCV error, keep box=None
             box = None
 
-        angles_result.append({
+        angle_entry: Dict[str, Any] = {
             "angle": angle,
             "new_damage": new_damage,
             "description": judge_res.get("description", ""),
@@ -64,7 +64,10 @@ def compare_inspection(
             "photo_quality_ok": judge_res.get("photo_quality_ok", True),
             "box": box,
             "highlight_path": out_path if os.path.exists(out_path) else None,
-        })
+        }
+        if judge_res.get("llm_error"):
+            angle_entry["llm_error"] = True
+        angles_result.append(angle_entry)
 
     overall_new_damage = any(a["new_damage"] for a in angles_result)
     
