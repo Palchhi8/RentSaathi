@@ -253,17 +253,35 @@ def _call_llm_turn(messages: List[Dict[str, Any]], tools: List[Dict[str, Any]]) 
                 )
             )
 
+        system_with_date = (
+            f"{SYSTEM_PROMPT}\n\n"
+            f"CURRENT DATE: {datetime.date.today().isoformat()}. "
+            f"Resolve relative dates (like 'today', 'tomorrow', '3 dec') against this date."
+        )
         config = types.GenerateContentConfig(
-            system_instruction=SYSTEM_PROMPT,
+            system_instruction=system_with_date,
             tools=gemini_tools,
             temperature=0.2,
         )
 
-        response = client.models.generate_content(
-            model=settings.llm_model,
-            contents=gemini_contents,
-            config=config,
-        )
+        primary_model = settings.llm_model or "gemini-2.5-flash"
+        try:
+            response = client.models.generate_content(
+                model=primary_model,
+                contents=gemini_contents,
+                config=config,
+            )
+        except Exception as primary_err:
+            err_str = str(primary_err)
+            if any(code in err_str for code in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED")) and primary_model != "gemini-2.5-flash-lite":
+                logger.warning("Primary model %s hit transient error (%s); retrying with gemini-2.5-flash-lite", primary_model, err_str[:120])
+                response = client.models.generate_content(
+                    model="gemini-2.5-flash-lite",
+                    contents=gemini_contents,
+                    config=config,
+                )
+            else:
+                raise
 
         # Check for function calls
         tool_calls = []

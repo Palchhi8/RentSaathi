@@ -94,10 +94,22 @@ def _call_gemini_vision(before_path: str, after_path: str, angle: str, prompt: s
             "Image 2 (Return / After):",
             img_after,
         ]
-        response = client.models.generate_content(
-            model=settings.llm_model or "gemini-2.5-flash",
-            contents=contents,
-        )
+        primary_model = settings.llm_model or "gemini-2.5-flash"
+        try:
+            response = client.models.generate_content(
+                model=primary_model,
+                contents=contents,
+            )
+        except Exception as primary_err:
+            err_str = str(primary_err)
+            if any(code in err_str for code in ("503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED")) and primary_model != "gemini-2.5-flash-lite":
+                logger.warning("Vision model %s hit transient error (%s); retrying with gemini-2.5-flash-lite", primary_model, err_str[:120])
+                response = client.models.generate_content(
+                    model="gemini-2.5-flash-lite",
+                    contents=contents,
+                )
+            else:
+                raise
         return response.text or ""
     except ImportError:
         # Fallback to google-generativeai
