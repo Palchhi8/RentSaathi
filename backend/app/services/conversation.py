@@ -16,13 +16,18 @@ import cv2
 import numpy as np
 from sqlalchemy.orm import Session
 
-from app.agent.loop import run_turn
+from app.agent.loop import (
+    detect_message_language,
+    get_or_create_chat_state,
+    run_turn,
+)
 from app.agent.tools import tool_escalate_to_owner
 from app.channels.base import ChannelAdapter
 from app.db import SessionLocal
 from app.logging_config import booking_log_context
 from app.models import (
     Booking,
+    ChatState,
     DamageReport,
     Inspection,
     InspectionPhoto,
@@ -30,6 +35,7 @@ from app.models import (
     Owner,
     OwnerNotification,
     Setting,
+    ToolExecution,
     Vehicle,
 )
 from app.routers.settings import get_or_create_settings
@@ -461,13 +467,49 @@ async def handle_incoming(
             elif cleaned_text.startswith("/help"):
                 help_msg = (
                     "RentSaathi Assistant Help:\n\n"
-                    "• Bookings: Ask in English, Hindi, or Hinglish (e.g., 'scooter chahiye 3 din ke liye')\n"
+                    "• Bookings: Ask in English, Hindi, or Hinglish (e.g., 'I need a scooter for 3 days')\n"
                     "• Inspections: Send vehicle photos when prompted during pickup and return\n"
+                    "• /new: Clear conversation history (keeps your bookings and photos safe)\n"
                     "• /link <code>: Link your Telegram account as shop owner using the dashboard code\n"
                     "• /start: Welcome message\n"
                     "• /help: Show this guide"
                 )
                 return {"type": "command", "text": help_msg}
+
+            elif cleaned_text.startswith("/new"):
+                chat_state = get_or_create_chat_state(session, channel_clean, chat_id_clean)
+                lang = chat_state.language_preference
+                if not lang:
+                    last_user_msg = (
+                        session.query(Message)
+                        .filter(
+                            Message.channel == channel_clean,
+                            Message.chat_id == chat_id_clean,
+                            Message.role == "user",
+                        )
+                        .order_by(Message.id.desc())
+                        .first()
+                    )
+                    lang = detect_message_language(last_user_msg.content) if last_user_msg else "english"
+
+                # Clear ONLY conversation history & unconsumed tool log (keep bookings, photos, language pref)
+                session.query(Message).filter(
+                    Message.channel == channel_clean,
+                    Message.chat_id == chat_id_clean,
+                ).delete(synchronize_session=False)
+                session.query(ToolExecution).filter(
+                    ToolExecution.channel == channel_clean,
+                    ToolExecution.chat_id == chat_id_clean,
+                ).delete(synchronize_session=False)
+                session.commit()
+
+                if lang == "hindi":
+                    cleared_msg = "बातचीत का इतिहास साफ़ कर दिया गया है! आपकी बुकिंग और फोटो सुरक्षित हैं। बताइए, मैं आपकी क्या मदद कर सकता हूँ?"
+                elif lang == "hinglish":
+                    cleared_msg = "Conversation history clear ho gaya hai! Aapki bookings aur photos safe hain. Batayein, main aapki kya madad kar sakta hoon?"
+                else:
+                    cleared_msg = "Conversation history cleared! Your bookings and inspection photos are safe. How can I help you today?"
+                return {"type": "command", "text": cleared_msg}
 
             elif cleaned_text.startswith("/link"):
                 parts = cleaned_text.split()

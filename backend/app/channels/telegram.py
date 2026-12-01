@@ -60,6 +60,7 @@ class TelegramAdapter(ChannelAdapter):
         # Command handlers
         app.add_handler(CommandHandler("start", self._on_start_command))
         app.add_handler(CommandHandler("help", self._on_help_command))
+        app.add_handler(CommandHandler("new", self._on_new_command))
         app.add_handler(CommandHandler("link", self._on_link_command))
         app.add_handler(CommandHandler("charge", self._on_charge_command))
 
@@ -191,6 +192,19 @@ class TelegramAdapter(ChannelAdapter):
             channel="telegram",
             chat_id=chat_id,
             text="/help",
+            adapter=self,
+        )
+        if reply and reply.get("text"):
+            await self.send_text(chat_id=chat_id, text=reply["text"])
+
+    async def _on_new_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        from app.services.conversation import handle_incoming
+
+        chat_id = str(update.effective_chat.id)
+        reply = await handle_incoming(
+            channel="telegram",
+            chat_id=chat_id,
+            text="/new",
             adapter=self,
         )
         if reply and reply.get("text"):

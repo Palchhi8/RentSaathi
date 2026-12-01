@@ -13,6 +13,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -180,4 +181,17 @@ class ToolExecution(Base):
     consumed_in_turn: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime.datetime] = mapped_column(
         DateTime, default=datetime.datetime.utcnow
+    )
+
+
+class ChatState(Base):
+    __tablename__ = "chat_states"
+    __table_args__ = (UniqueConstraint("channel", "chat_id", name="uq_chat_state_channel_chat"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    channel: Mapped[str] = mapped_column(String(20), index=True)
+    chat_id: Mapped[str] = mapped_column(String(100), index=True)
+    language_preference: Mapped[Optional[str]] = mapped_column(String(20), nullable=True, default=None)
+    updated_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow
     )

@@ -36,7 +36,7 @@ def tool_check_availability(
         return {"error": "start_date must be strictly before end_date."}
 
     vehicles = find_available(db, vehicle_type, start_d, end_d)
-    return {
+    result: Dict[str, Any] = {
         "available": len(vehicles) > 0,
         "count": len(vehicles),
         "vehicle_type": vehicle_type.strip().lower(),
@@ -51,6 +51,51 @@ def tool_check_availability(
             for v in vehicles
         ],
     }
+
+    if not vehicles:
+        from app.services.bookings import is_available
+        duration_days = max(1, (end_d - start_d).days)
+
+        # Find nearest free dates for requested vehicle_type over the next 14 days
+        nearest_free = []
+        for offset in range(1, 15):
+            cand_start = start_d + datetime.timedelta(days=offset)
+            cand_end = cand_start + datetime.timedelta(days=duration_days)
+            free_for_cand = find_available(db, vehicle_type, cand_start, cand_end)
+            if free_for_cand:
+                nearest_free.append({
+                    "start_date": str(cand_start),
+                    "end_date": str(cand_end),
+                    "vehicles": [v.name for v in free_for_cand],
+                })
+                if len(nearest_free) >= 2:
+                    break
+
+        # Find other active vehicle types available on the requested dates
+        req_type_norm = vehicle_type.strip().lower()
+        distinct_types = [
+            row[0]
+            for row in db.query(Vehicle.type)
+            .filter(Vehicle.active.is_(True), Vehicle.type != req_type_norm)
+            .distinct()
+            .all()
+        ]
+        other_types = []
+        for t_name in distinct_types:
+            alt_vehicles = find_available(db, t_name, start_d, end_d)
+            if alt_vehicles:
+                other_types.append({
+                    "vehicle_type": t_name,
+                    "vehicles": [
+                        {"vehicle_id": v.id, "name": v.name, "price_per_day": v.price_per_day}
+                        for v in alt_vehicles
+                    ],
+                })
+
+        result["nearest_free_dates"] = nearest_free
+        result["other_available_types"] = other_types
+
+    return result
 
 
 def tool_create_booking(
