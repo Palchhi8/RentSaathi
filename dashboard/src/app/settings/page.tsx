@@ -25,6 +25,7 @@ interface ShopSettings {
   deposit_amount: number;
   id_retention_days: number;
   rental_terms_text: string;
+  allowed_vehicle_classes: string[];
 }
 
 interface IntegrationStatusData {
@@ -45,7 +46,9 @@ export default function SettingsPage() {
     deposit_amount: 0,
     id_retention_days: 30,
     rental_terms_text: "",
+    allowed_vehicle_classes: [],
   });
+  const [allowedClassesText, setAllowedClassesText] = useState("");
 
   const [integrations, setIntegrations] = useState<IntegrationStatusData | null>(null);
   const [loading, setLoading] = useState(true);
@@ -97,6 +100,10 @@ export default function SettingsPage() {
       } else if ("sData" in result) {
         setError("");
         setSettingsForm(result.sData);
+        const clsList = Array.isArray(result.sData?.allowed_vehicle_classes)
+          ? result.sData.allowed_vehicle_classes
+          : [];
+        setAllowedClassesText(clsList.join(", "));
         if (result.iData) setIntegrations(result.iData);
       }
       setLoading(false);
@@ -113,10 +120,17 @@ export default function SettingsPage() {
     setError("");
 
     try {
+      const parsedClasses = allowedClassesText
+        .split(",")
+        .map((c) => c.trim().toUpperCase())
+        .filter(Boolean);
       const res = await fetch("/api/backend/settings", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(settingsForm),
+        body: JSON.stringify({
+          ...settingsForm,
+          allowed_vehicle_classes: parsedClasses,
+        }),
       });
       if (!res.ok) {
         const d = await res.json().catch(() => ({}));
@@ -378,6 +392,19 @@ export default function SettingsPage() {
                         className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm text-slate-900"
                       />
                     </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-sm font-medium text-slate-700 mb-1">
+                      Allowed Vehicle Classes (comma-separated, leave blank to flag for owner review)
+                    </label>
+                    <input
+                      type="text"
+                      value={allowedClassesText}
+                      onChange={(e) => setAllowedClassesText(e.target.value)}
+                      placeholder="e.g. MCWG, MCWOG, LMV"
+                      className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm text-slate-900 uppercase"
+                    />
                   </div>
 
                   <div>

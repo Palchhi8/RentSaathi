@@ -51,6 +51,7 @@ def _ensure_sqlite_columns(target_engine: Engine) -> None:
             "deposit_amount": "FLOAT NOT NULL DEFAULT 0.0",
             "id_retention_days": "INTEGER NOT NULL DEFAULT 30",
             "rental_terms_text": "TEXT NOT NULL DEFAULT ''",
+            "allowed_vehicle_classes": "TEXT NOT NULL DEFAULT '[]'",
         },
         "bookings": {
             "deposit_amount": "FLOAT NOT NULL DEFAULT 0.0",
@@ -58,6 +59,18 @@ def _ensure_sqlite_columns(target_engine: Engine) -> None:
             "deposit_resolution": "VARCHAR(20) NOT NULL DEFAULT 'none'",
             "deposit_deducted": "FLOAT NOT NULL DEFAULT 0.0",
             "deposit_refunded": "FLOAT NOT NULL DEFAULT 0.0",
+        },
+        "customer_profiles": {
+            "licence_last4": "VARCHAR(8)",
+            "dob": "DATE",
+            "issue_state": "VARCHAR(80)",
+            "vehicle_classes_json": "TEXT NOT NULL DEFAULT '[]'",
+            "checks_json": "TEXT NOT NULL DEFAULT '[]'",
+            "selfie_code": "VARCHAR(20)",
+            "step_attempts": "INTEGER NOT NULL DEFAULT 0",
+        },
+        "verification_docs": {
+            "image_phash": "VARCHAR(64)",
         },
     }
 

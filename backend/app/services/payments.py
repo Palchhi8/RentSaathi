@@ -222,13 +222,64 @@ def process_razorpay_webhook(
             move(booking, "quoted", db=db)
 
         if booking.status == "quoted":
+            from app.services.bookings import IllegalStatusTransitionError
+
             move(booking, "advance_paid", db=db)
-            move(booking, "confirmed", db=db)
             if float(getattr(booking, "deposit_amount", 0.0) or 0.0) > 0:
                 booking.deposit_held = float(booking.deposit_amount)
                 booking.deposit_resolution = "held"
+
+            awaiting_owner_approval = False
+            try:
+                move(booking, "confirmed", db=db)
+            except IllegalStatusTransitionError:
+                awaiting_owner_approval = True
+
             db.commit()
             db.refresh(booking)
+
+            if awaiting_owner_approval:
+                logger.info("Payment received; booking at advance_paid awaiting owner approval (deposit_held=%.2f).", booking.deposit_held)
+                deposit_line = (
+                    f"\nSecurity deposit held: ₹{booking.deposit_held:.2f}."
+                    if float(getattr(booking, "deposit_held", 0.0) or 0.0) > 0
+                    else ""
+                )
+                cust_msg = (
+                    f"✅ Payment received for Booking #{booking.id}!{deposit_line}\n\n"
+                    f"Your booking is now waiting for shop owner verification approval before final confirmation."
+                )
+                if adapter and booking.customer_chat_id:
+                    try:
+                        import asyncio
+                        coro = adapter.send_text(booking.customer_chat_id, cust_msg)
+                        try:
+                            loop = asyncio.get_running_loop()
+                            loop.create_task(coro)
+                        except RuntimeError:
+                            asyncio.run(coro)
+                    except Exception as e:
+                        logger.warning("Failed to notify customer %s of advance_paid state: %s", booking.customer_chat_id, e)
+
+                notify_owner(
+                    db=db,
+                    kind="payment_awaiting_owner_approval",
+                    payload={
+                        "booking_id": booking.id,
+                        "customer_name": booking.customer_name,
+                        "advance_amount": booking.advance_amount,
+                        "deposit_held": booking.deposit_held,
+                    },
+                    adapter=adapter,
+                )
+                return {
+                    "status": "advance_paid",
+                    "awaiting_owner_approval": True,
+                    "booking_id": booking.id,
+                    "advance_amount": booking.advance_amount,
+                    "deposit_held": booking.deposit_held,
+                }
+
             logger.info("Payment confirmed via webhook; booking moved to confirmed (deposit_held=%.2f).", booking.deposit_held)
 
             # Notify customer

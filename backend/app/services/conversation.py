@@ -49,12 +49,14 @@ from app.services.bookings import (
 )
 from app.services.owner_chat import link_owner_chat
 from app.services.verification import (
-    evaluate_and_record_licence,
+    generate_selfie_code,
     get_next_verification_step,
     get_or_create_customer_profile,
+    get_profile_flags,
     is_customer_blocked,
     is_verification_submitted,
     save_private_verification_file,
+    validate_verification_upload,
 )
 from app.vision.compare import compare_inspection
 
@@ -436,6 +438,19 @@ async def send_owner_comparison_review(
 
 # --- Verification Helpers ---
 
+def _get_chat_language(db: Session, channel: str, chat_id: str) -> str:
+    chat_state = get_or_create_chat_state(db, channel, chat_id)
+    if chat_state.language_preference:
+        return chat_state.language_preference
+    last_user = (
+        db.query(Message)
+        .filter(Message.channel == channel, Message.chat_id == chat_id, Message.role == "user")
+        .order_by(Message.id.desc())
+        .first()
+    )
+    return detect_message_language(last_user.content) if last_user else "english"
+
+
 async def _send_verification_step_prompt(
     db: Session,
     channel: str,
@@ -446,15 +461,25 @@ async def _send_verification_step_prompt(
     prefix_msg: str = "",
 ) -> Dict[str, Any]:
     """Prompt customer for the next missing verification step using channel UI controls."""
+    lang = _get_chat_language(db, channel, chat_id)
     next_step = get_next_verification_step(db, profile)
     profile.verification_step = next_step or "completed"
+
+    if next_step == "awaiting_selfie" and not profile.selfie_code:
+        profile.selfie_code = generate_selfie_code()
+
     db.commit()
 
     if next_step == "awaiting_phone":
-        msg = (
-            f"{prefix_msg}Before we confirm your booking, please share your phone number "
-            "using the 'Share Phone Number' button below."
-        )
+        if lang == "hindi":
+            msg = f"{prefix_msg}बुकिंग कन्फ़र्म करने से पहले कृपया नीचे दिए गए 'Share Phone Number' बटन से अपना फ़ोन नंबर साझा करें।"
+        elif lang == "hinglish":
+            msg = f"{prefix_msg}Booking confirm karne se pehle kripya neeche diye gaye 'Share Phone Number' button se apna phone number share karein."
+        else:
+            msg = (
+                f"{prefix_msg}Before we confirm your booking, please share your phone number "
+                "using the 'Share Phone Number' button below."
+            )
         already_sent = False
         if adapter and hasattr(adapter, "send_contact_request"):
             already_sent = await adapter.send_contact_request(
@@ -464,15 +489,47 @@ async def _send_verification_step_prompt(
             )
         return {"type": "verification_prompt", "step": "awaiting_phone", "text": msg, "already_sent": already_sent}
 
-    if next_step == "awaiting_licence":
-        msg = f"{prefix_msg}Thank you! Now please send a clear photo of your driving licence."
-        return {"type": "verification_prompt", "step": "awaiting_licence", "text": msg, "already_sent": False}
+    if next_step == "awaiting_front":
+        if lang == "hindi":
+            msg = f"{prefix_msg}धन्यवाद! अब कृपया अपने ड्राइविंग लाइसेंस के सामने (FRONT) हिस्से की स्पष्ट फ़ोटो भेजें (सभी चारों कोने दिखने चाहिए)।"
+        elif lang == "hinglish":
+            msg = f"{prefix_msg}Shukriya! Ab kripya apne driving licence ke FRONT side ki clear photo bhejein (poore card ke 4 corners visible hone chahiye)."
+        else:
+            msg = (
+                f"{prefix_msg}Thank you! Now please send a clear photo of the FRONT side of your driving licence "
+                "(ensure all 4 corners are visible without glare or blur)."
+            )
+        return {"type": "verification_prompt", "step": "awaiting_front", "text": msg, "already_sent": False}
+
+    if next_step == "awaiting_back":
+        if lang == "hindi":
+            msg = f"{prefix_msg}लाइसेंस का फ्रंट सत्यापित हो गया! अब कृपया अपने ड्राइविंग लाइसेंस के पीछे (BACK) हिस्से की स्पष्ट फ़ोटो भेजें।"
+        elif lang == "hinglish":
+            msg = f"{prefix_msg}Licence front check ho gaya! Ab kripya apne driving licence ke BACK side ki clear photo bhejein."
+        else:
+            msg = (
+                f"{prefix_msg}Front of driving licence checked! Now please send a clear photo of the BACK side "
+                "of your driving licence."
+            )
+        return {"type": "verification_prompt", "step": "awaiting_back", "text": msg, "already_sent": False}
 
     if next_step == "awaiting_selfie":
-        msg = (
-            f"{prefix_msg}Driving licence received! Now please send a selfie photo of yourself "
-            "holding your driving licence."
-        )
+        code = profile.selfie_code
+        if lang == "hindi":
+            msg = (
+                f"{prefix_msg}बढ़िया! अब एक सेल्फ़ी भेजें जिसमें आपका चेहरा, आपका ड्राइविंग लाइसेंस कार्ड, "
+                f"और कागज़ पर साफ़ लिखा यह कोड दिखाई दे: **{code}**"
+            )
+        elif lang == "hinglish":
+            msg = (
+                f"{prefix_msg}Badhiya! Ab ek selfie bhejein jisme aapka face, driving licence card, "
+                f"aur ek paper par likha yeh code visible ho: **{code}**"
+            )
+        else:
+            msg = (
+                f"{prefix_msg}Great! Now please send a selfie holding your driving licence AND a piece of paper "
+                f"clearly showing this code: **{code}**"
+            )
         return {"type": "verification_prompt", "step": "awaiting_selfie", "text": msg, "already_sent": False}
 
     if next_step == "awaiting_terms":
@@ -492,7 +549,24 @@ async def _send_verification_step_prompt(
             )
         return {"type": "verification_prompt", "step": "awaiting_terms", "text": msg, "already_sent": already_sent}
 
-    # Verification complete: generate Razorpay payment link if a quoted booking awaits payment
+    # Verification steps submitted: set screened_pending_review or flagged (never auto-approve!)
+    flags = get_profile_flags(profile)
+    if profile.status not in ("blocked", "owner_approved"):
+        profile.status = "flagged" if flags else "screened_pending_review"
+    db.commit()
+
+    notify_owner(
+        db=db,
+        kind="verification_flagged" if flags else "verification_ready_for_review",
+        payload={
+            "profile_id": profile.id,
+            "chat_id": chat_id,
+            "status": profile.status,
+            "flags": flags,
+        },
+        adapter=adapter,
+    )
+
     quoted = (
         db.query(Booking)
         .filter(
@@ -512,7 +586,10 @@ async def _send_verification_step_prompt(
                 return {
                     "type": "verification_completed",
                     "step": "completed",
-                    "text": f"{prefix_msg}✅ Verification and terms recorded!\n\n{pay_res['message']}",
+                    "text": (
+                        f"{prefix_msg}✅ Verification documents and terms submitted for owner approval!\n\n"
+                        f"{pay_res['message']}"
+                    ),
                     "already_sent": False,
                 }
             except Exception as e:
@@ -521,7 +598,10 @@ async def _send_verification_step_prompt(
     return {
         "type": "verification_completed",
         "step": "completed",
-        "text": f"{prefix_msg}✅ Verification and rental terms acceptance recorded! We can now proceed with your booking.",
+        "text": (
+            f"{prefix_msg}✅ Verification documents and rental terms submitted! "
+            "The shop owner will review and approve your profile before confirming the booking."
+        ),
         "already_sent": False,
     }
 
@@ -540,9 +620,9 @@ def _should_capture_verification_photo(
         .filter(CustomerProfile.channel == channel, CustomerProfile.chat_id == chat_id)
         .first()
     )
-    if not profile or profile.status == "blocked":
+    if not profile or profile.status == "blocked" or profile.verification_step == "needs_review":
         return None
-    if profile.verification_step in ("awaiting_licence", "awaiting_selfie"):
+    if profile.verification_step in ("awaiting_front", "awaiting_back", "awaiting_selfie"):
         return profile
     has_quoted = (
         db.query(Booking)
@@ -554,7 +634,7 @@ def _should_capture_verification_photo(
         .first()
         is not None
     )
-    if has_quoted and get_next_verification_step(db, profile) in ("awaiting_licence", "awaiting_selfie"):
+    if has_quoted and get_next_verification_step(db, profile) in ("awaiting_front", "awaiting_back", "awaiting_selfie"):
         return profile
     return None
 
@@ -720,50 +800,86 @@ async def handle_incoming(
 
         # 3. Photo message handling
         if photo is not None:
-            # Check photo quality (resolution & blur)
-            is_valid, quality_msg = validate_photo_quality(photo)
-            if not is_valid:
-                return {"type": "photo_rejected", "text": quality_msg}
-
-            # Route verification photos (licence / selfie) before vehicle inspection if onboarding is active
+            # Check KYC verification photo capture FIRST before vehicle inspection quality gate
             ver_profile = _should_capture_verification_photo(
                 session, channel_clean, chat_id_clean, shop_settings
             )
             if ver_profile is not None:
                 step = get_next_verification_step(session, ver_profile)
-                if step in ("awaiting_licence", "awaiting_selfie"):
-                    kind = "licence" if step == "awaiting_licence" else "selfie"
+                if step in ("awaiting_front", "awaiting_back", "awaiting_selfie"):
+                    kind_map = {
+                        "awaiting_front": "front",
+                        "awaiting_back": "back",
+                        "awaiting_selfie": "selfie",
+                    }
+                    kind = kind_map[step]
                     saved_path = save_private_verification_file(ver_profile.id, kind, photo)
-                    if kind == "licence":
-                        _, payload, flags = evaluate_and_record_licence(
+                    lang = _get_chat_language(session, channel_clean, chat_id_clean)
+                    val_res = validate_verification_upload(
+                        db=session,
+                        profile=ver_profile,
+                        kind=kind,
+                        file_path=saved_path,
+                        lang=lang,
+                    )
+                    if val_res["flags"]:
+                        notify_owner(
                             db=session,
-                            profile=ver_profile,
-                            file_path=saved_path,
+                            kind="verification_flagged",
+                            payload={
+                                "profile_id": ver_profile.id,
+                                "chat_id": chat_id_clean,
+                                "step": kind,
+                                "flags": val_res["flags"],
+                            },
+                            adapter=adapter,
                         )
-                        if flags:
+                    if not val_res["passed"]:
+                        if val_res["escalated"]:
                             notify_owner(
                                 db=session,
-                                kind="verification_flagged",
+                                kind="verification_escalation",
                                 payload={
                                     "profile_id": ver_profile.id,
                                     "chat_id": chat_id_clean,
-                                    "flags": flags,
-                                    "extracted": payload,
+                                    "failed_step": kind,
+                                    "attempts": ver_profile.step_attempts,
+                                    "doc_ids": [d.id for d in ver_profile.docs],
                                 },
                                 adapter=adapter,
                             )
-                    else:
-                        doc = VerificationDoc(
-                            profile_id=ver_profile.id,
-                            kind="selfie",
-                            file_path=saved_path,
-                            extracted_json="{}",
-                        )
-                        session.add(doc)
-                        session.commit()
+                            owner_row = session.query(Owner).first()
+                            if owner_row and owner_row.telegram_chat_id and adapter:
+                                for d in ver_profile.docs:
+                                    if d.file_path and os.path.exists(d.file_path):
+                                        try:
+                                            await adapter.send_photo(
+                                                chat_id=str(owner_row.telegram_chat_id),
+                                                photo=d.file_path,
+                                                caption=f"[Manual Review] Customer #{ver_profile.id} ({d.kind})",
+                                            )
+                                        except Exception as e:
+                                            logger.warning("Failed sending verification photo to owner: %s", e)
+                            return {
+                                "type": "verification_escalated",
+                                "step": "needs_review",
+                                "text": val_res["message"],
+                            }
+                        return {
+                            "type": "verification_rejected",
+                            "step": step,
+                            "attempts": ver_profile.step_attempts,
+                            "text": val_res["message"],
+                        }
+
                     return await _send_verification_step_prompt(
                         session, channel_clean, chat_id_clean, ver_profile, shop_settings, adapter
                     )
+
+            # Check photo quality (resolution & blur) for vehicle inspection photos
+            is_valid, quality_msg = validate_photo_quality(photo)
+            if not is_valid:
+                return {"type": "photo_rejected", "text": quality_msg}
 
             # Locate active booking & inspection kind
             target = get_active_inspection_target(session, channel_clean, chat_id_clean)

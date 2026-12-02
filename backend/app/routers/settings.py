@@ -1,4 +1,6 @@
 """Settings router."""
+import json
+from typing import List
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
@@ -24,6 +26,7 @@ def get_or_create_settings(db: Session) -> Setting:
             deposit_amount=0.0,
             id_retention_days=30,
             rental_terms_text="",
+            allowed_vehicle_classes="[]",
         )
         db.add(setting)
         db.commit()
@@ -57,6 +60,10 @@ def update_settings(
     setting.deposit_amount = float(payload.deposit_amount)
     setting.id_retention_days = payload.id_retention_days
     setting.rental_terms_text = (payload.rental_terms_text or "").strip()
+    cleaned_classes: List[str] = list(
+        dict.fromkeys(c.strip().upper() for c in (payload.allowed_vehicle_classes or []) if c.strip())
+    )
+    setting.allowed_vehicle_classes = json.dumps(cleaned_classes)
     db.commit()
     db.refresh(setting)
     return setting

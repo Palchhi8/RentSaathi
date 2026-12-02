@@ -45,6 +45,7 @@ class Setting(Base):
     deposit_amount: Mapped[float] = mapped_column(Float, default=0.0)
     id_retention_days: Mapped[int] = mapped_column(Integer, default=30)
     rental_terms_text: Mapped[str] = mapped_column(Text, default="")
+    allowed_vehicle_classes: Mapped[str] = mapped_column(Text, default="[]")
 
 
 class Booking(Base):
@@ -216,15 +217,22 @@ class CustomerProfile(Base):
     phone: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
     full_name: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
     licence_number_hash: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, index=True)
+    licence_last4: Mapped[Optional[str]] = mapped_column(String(8), nullable=True)
     licence_expiry: Mapped[Optional[datetime.date]] = mapped_column(Date, nullable=True)
+    dob: Mapped[Optional[datetime.date]] = mapped_column(Date, nullable=True)
+    issue_state: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
+    vehicle_classes_json: Mapped[str] = mapped_column(Text, default="[]")
     status: Mapped[str] = mapped_column(
         String(30), default="needs_review", index=True
-    )  # verified | needs_review | flagged | blocked
+    )  # needs_review | screened_pending_review | flagged | owner_approved | blocked
     notes: Mapped[str] = mapped_column(Text, default="")
     flags_json: Mapped[str] = mapped_column(Text, default="[]")
+    checks_json: Mapped[str] = mapped_column(Text, default="[]")
     verification_step: Mapped[Optional[str]] = mapped_column(
         String(30), nullable=True, default=None
-    )  # awaiting_phone | awaiting_licence | awaiting_selfie | awaiting_terms | completed
+    )  # awaiting_phone | awaiting_front | awaiting_back | awaiting_selfie | awaiting_terms | completed | needs_review
+    selfie_code: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    step_attempts: Mapped[int] = mapped_column(Integer, default=0)
     terms_accepted_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime, nullable=True)
     terms_accepted_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime.datetime] = mapped_column(
@@ -244,8 +252,9 @@ class VerificationDoc(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     profile_id: Mapped[int] = mapped_column(ForeignKey("customer_profiles.id"), index=True)
-    kind: Mapped[str] = mapped_column(String(20))  # licence | selfie
+    kind: Mapped[str] = mapped_column(String(20))  # front | back | selfie
     file_path: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
+    image_phash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
     extracted_json: Mapped[str] = mapped_column(Text, default="{}")
     retention_deleted_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime.datetime] = mapped_column(

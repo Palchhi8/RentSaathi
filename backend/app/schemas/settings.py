@@ -1,5 +1,24 @@
 """Pydantic schemas for shop settings."""
-from pydantic import BaseModel, ConfigDict, Field
+import json
+from typing import List
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+def _parse_classes_list(v) -> List[str]:
+    if isinstance(v, list):
+        return [str(x).strip() for x in v if str(x).strip()]
+    if isinstance(v, str):
+        s = v.strip()
+        if not s:
+            return []
+        try:
+            parsed = json.loads(s)
+            if isinstance(parsed, list):
+                return [str(x).strip() for x in parsed if str(x).strip()]
+        except Exception:
+            pass
+        return [x.strip() for x in s.split(",") if x.strip()]
+    return []
 
 
 class SettingBase(BaseModel):
@@ -12,6 +31,12 @@ class SettingBase(BaseModel):
     deposit_amount: float = Field(default=0.0, ge=0.0)
     id_retention_days: int = Field(default=30, gt=0)
     rental_terms_text: str = Field(default="")
+    allowed_vehicle_classes: List[str] = Field(default_factory=list)
+
+    @field_validator("allowed_vehicle_classes", mode="before")
+    @classmethod
+    def coerce_classes(cls, v) -> List[str]:
+        return _parse_classes_list(v)
 
 
 class SettingUpdate(BaseModel):
@@ -24,6 +49,12 @@ class SettingUpdate(BaseModel):
     deposit_amount: float = Field(default=0.0, ge=0.0)
     id_retention_days: int = Field(default=30, gt=0)
     rental_terms_text: str = Field(default="")
+    allowed_vehicle_classes: List[str] = Field(default_factory=list)
+
+    @field_validator("allowed_vehicle_classes", mode="before")
+    @classmethod
+    def coerce_classes(cls, v) -> List[str]:
+        return _parse_classes_list(v)
 
 
 class SettingResponse(SettingBase):

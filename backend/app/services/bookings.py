@@ -104,7 +104,6 @@ def move(booking: Booking, new_status: str, db: Optional[Session] = None) -> Boo
     if db is not None and getattr(booking, "id", None) is not None:
         if new_status == "confirmed":
             from app.models import CustomerProfile, Setting
-            from app.services.verification import is_verification_submitted
 
             profile = (
                 db.query(CustomerProfile)
@@ -120,10 +119,10 @@ def move(booking: Booking, new_status: str, db: Optional[Session] = None) -> Boo
                 )
             shop_settings = db.query(Setting).first()
             if shop_settings and getattr(shop_settings, "verification_required", False):
-                if not is_verification_submitted(db, profile):
+                if not profile or profile.status != "owner_approved":
                     raise IllegalStatusTransitionError(
-                        f"Cannot confirm booking #{booking.id}: customer verification "
-                        f"(phone, licence, selfie, and terms acceptance) is required."
+                        f"Cannot move booking #{booking.id} past advance_paid to 'confirmed': "
+                        f"customer profile must be owner_approved (current status: {profile.status if profile else 'none'})."
                     )
         elif new_status == "picked_up":
             insp_status = get_inspection_status(db, booking.id)

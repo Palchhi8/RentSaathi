@@ -11,7 +11,13 @@ from sqlalchemy.orm import Session
 from app.db import get_db
 from app.dependencies import get_current_owner
 from app.models import Booking, CustomerProfile, Owner, VerificationDoc
-from app.services.verification import PRIVATE_VERIFICATION_ROOT, get_profile_flags
+from app.services.bookings import move
+from app.services.verification import (
+    PRIVATE_VERIFICATION_ROOT,
+    get_profile_checks,
+    get_profile_flags,
+    mask_licence_display,
+)
 
 router = APIRouter(prefix="/customers", tags=["customers"])
 
@@ -26,10 +32,14 @@ def _serialize_doc(doc: VerificationDoc) -> Dict[str, Any]:
         extracted = json.loads(doc.extracted_json or "{}")
     except Exception:
         extracted = {}
+    # Never expose raw full licence_number even for legacy docs
+    if isinstance(extracted, dict):
+        extracted.pop("licence_number", None)
     file_available = bool(doc.file_path and os.path.exists(doc.file_path) and doc.retention_deleted_at is None)
     return {
         "id": doc.id,
         "kind": doc.kind,
+        "image_phash": doc.image_phash,
         "extracted": extracted,
         "file_available": file_available,
         "retention_deleted_at": doc.retention_deleted_at,
@@ -47,6 +57,11 @@ def _serialize_profile_summary(db: Session, profile: CustomerProfile) -> Dict[st
         .all()
     )
     disputes_count = sum(1 for b in bookings if b.damage_report is not None)
+    try:
+        vehicle_classes = json.loads(profile.vehicle_classes_json or "[]")
+    except Exception:
+        vehicle_classes = []
+
     return {
         "id": profile.id,
         "channel": profile.channel,
@@ -54,9 +69,17 @@ def _serialize_profile_summary(db: Session, profile: CustomerProfile) -> Dict[st
         "phone": profile.phone,
         "full_name": profile.full_name,
         "has_licence_hash": bool(profile.licence_number_hash),
+        "licence_last4": profile.licence_last4,
+        "licence_masked": mask_licence_display(profile.licence_last4),
         "licence_expiry": profile.licence_expiry,
+        "dob": profile.dob,
+        "issue_state": profile.issue_state,
+        "vehicle_classes": vehicle_classes,
+        "selfie_code": profile.selfie_code,
+        "step_attempts": profile.step_attempts,
         "status": profile.status,
         "flags": get_profile_flags(profile),
+        "checks": get_profile_checks(profile),
         "notes": profile.notes or "",
         "verification_step": profile.verification_step,
         "terms_accepted_at": profile.terms_accepted_at,
@@ -84,7 +107,7 @@ def get_customer_detail(
     db: Session = Depends(get_db),
     _owner: Owner = Depends(get_current_owner),
 ) -> Dict[str, Any]:
-    """Retrieve full customer profile, private verification docs, bookings, and dispute history (owner only)."""
+    """Retrieve full customer profile, private verification docs, checks, bookings, and dispute history (owner only)."""
     profile = db.query(CustomerProfile).filter(CustomerProfile.id == profile_id).first()
     if not profile:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Customer #{profile_id} not found.")
@@ -139,15 +162,15 @@ def update_customer_status(
     db: Session = Depends(get_db),
     _owner: Owner = Depends(get_current_owner),
 ) -> Dict[str, Any]:
-    """Owner action: approve -> 'verified', flag -> 'flagged', block -> 'blocked'."""
+    """Owner action: approve -> 'owner_approved', flag -> 'flagged', block -> 'blocked'."""
     profile = db.query(CustomerProfile).filter(CustomerProfile.id == profile_id).first()
     if not profile:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Customer #{profile_id} not found.")
 
     action = payload.action.strip().lower()
     mapping = {
-        "approve": "verified",
-        "verify": "verified",
+        "approve": "owner_approved",
+        "owner_approved": "owner_approved",
         "flag": "flagged",
         "block": "blocked",
     }
@@ -158,14 +181,35 @@ def update_customer_status(
         )
 
     profile.status = mapping[action]
-    if action == "approve":
-        # Clear previous auto-flags upon explicit owner approval
+    if profile.status == "owner_approved":
         profile.flags_json = "[]"
+        if profile.verification_step == "needs_review":
+            profile.verification_step = "completed"
     if payload.notes is not None:
         profile.notes = payload.notes.strip()
 
     db.commit()
     db.refresh(profile)
+
+    # Confirm any advance_paid bookings once owner explicitly approves the customer
+    if profile.status == "owner_approved":
+        pending_bookings = (
+            db.query(Booking)
+            .filter(
+                Booking.customer_channel == profile.channel,
+                Booking.customer_chat_id == profile.chat_id,
+                Booking.status == "advance_paid",
+            )
+            .all()
+        )
+        for b in pending_bookings:
+            try:
+                move(b, "confirmed", db=db)
+            except Exception:
+                pass
+        if pending_bookings:
+            db.commit()
+
     return _serialize_profile_summary(db, profile)
 
 

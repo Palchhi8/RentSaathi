@@ -14,7 +14,15 @@ import {
   ShieldCheck,
   UserCheck,
   Users,
+  XCircle,
 } from "lucide-react";
+
+interface CheckItem {
+  step?: string;
+  check: string;
+  status: "pass" | "warn" | "fail";
+  reason: string;
+}
 
 interface CustomerSummary {
   id: number;
@@ -23,9 +31,22 @@ interface CustomerSummary {
   phone: string | null;
   full_name: string | null;
   has_licence_hash: boolean;
+  licence_last4: string | null;
+  licence_masked: string | null;
   licence_expiry: string | null;
-  status: "verified" | "needs_review" | "flagged" | "blocked";
+  dob: string | null;
+  issue_state: string | null;
+  vehicle_classes: string[];
+  selfie_code: string | null;
+  step_attempts: number;
+  status:
+    | "owner_approved"
+    | "screened_pending_review"
+    | "flagged"
+    | "needs_review"
+    | "blocked";
   flags: string[];
+  checks: CheckItem[];
   notes: string;
   verification_step: string | null;
   terms_accepted_at: string | null;
@@ -37,7 +58,8 @@ interface CustomerSummary {
 
 interface VerificationDocItem {
   id: number;
-  kind: string;
+  kind: "front" | "back" | "selfie" | string;
+  image_phash?: string | null;
   extracted: Record<string, unknown>;
   file_available: boolean;
   retention_deleted_at: string | null;
@@ -67,10 +89,17 @@ interface CustomerDetail extends CustomerSummary {
 }
 
 const TRUST_BADGE_MAP: Record<string, string> = {
-  verified: "bg-emerald-100 text-emerald-800 border-emerald-200",
-  needs_review: "bg-blue-100 text-blue-800 border-blue-200",
+  owner_approved: "bg-emerald-100 text-emerald-800 border-emerald-200",
+  screened_pending_review: "bg-blue-100 text-blue-800 border-blue-200",
   flagged: "bg-amber-100 text-amber-800 border-amber-200",
+  needs_review: "bg-orange-100 text-orange-800 border-orange-200",
   blocked: "bg-rose-100 text-rose-800 border-rose-200",
+};
+
+const CHECK_BADGE_MAP: Record<string, string> = {
+  pass: "bg-emerald-50 text-emerald-800 border-emerald-200",
+  warn: "bg-amber-50 text-amber-900 border-amber-200",
+  fail: "bg-rose-50 text-rose-800 border-rose-200",
 };
 
 export default function CustomersPage() {
@@ -141,8 +170,7 @@ export default function CustomersPage() {
             typeof window !== "undefined"
               ? Number(new URLSearchParams(window.location.search).get("id") || 0)
               : 0;
-          const targetId =
-            list.find((c) => c.id === urlId)?.id ?? list[0].id;
+          const targetId = list.find((c) => c.id === urlId)?.id ?? list[0].id;
           void fetchCustomerDetail(targetId);
         }
       }
@@ -188,7 +216,7 @@ export default function CustomersPage() {
             Customer Verification & Trust
           </h1>
           <p className="text-sm text-slate-500 mt-0.5">
-            Review driving licences, selfies, flags, booking history, and manage customer access.
+            Review driving licence front, back, selfie, automated screening checks, and approve customers.
           </p>
         </div>
 
@@ -236,7 +264,7 @@ export default function CustomersPage() {
                           TRUST_BADGE_MAP[c.status] || "bg-slate-100 text-slate-700"
                         }`}
                       >
-                        {c.status.replace("_", " ")}
+                        {c.status.replaceAll("_", " ")}
                       </span>
                     </div>
                     <div className="text-xs text-slate-500 mt-1 flex items-center justify-between">
@@ -275,7 +303,7 @@ export default function CustomersPage() {
                   <div className="bg-white border border-slate-200 rounded-xl p-6 shadow-sm space-y-4">
                     <div className="flex flex-wrap items-start justify-between gap-4">
                       <div>
-                        <div className="flex items-center gap-2.5">
+                        <div className="flex items-center gap-2.5 flex-wrap">
                           <h2 className="text-xl font-bold text-slate-900">
                             {selected.full_name || `Customer (${selected.chat_id})`}
                           </h2>
@@ -284,7 +312,7 @@ export default function CustomersPage() {
                               TRUST_BADGE_MAP[selected.status] || "bg-slate-100 text-slate-700"
                             }`}
                           >
-                            {selected.status.replace("_", " ")}
+                            {selected.status.replaceAll("_", " ")}
                           </span>
                         </div>
                         <div className="text-sm text-slate-600 mt-1 flex flex-wrap gap-4">
@@ -295,10 +323,23 @@ export default function CustomersPage() {
                           <span>
                             {selected.channel}:{selected.chat_id}
                           </span>
+                          {selected.licence_masked && (
+                            <span>Licence: {selected.licence_masked}</span>
+                          )}
+                          {selected.dob && <span>DOB: {selected.dob}</span>}
                           {selected.licence_expiry && (
-                            <span>Licence Expiry: {selected.licence_expiry}</span>
+                            <span>Expiry: {selected.licence_expiry}</span>
+                          )}
+                          {selected.issue_state && (
+                            <span>State: {selected.issue_state}</span>
                           )}
                         </div>
+                        {selected.vehicle_classes.length > 0 && (
+                          <div className="text-xs text-slate-600 mt-1.5">
+                            <strong>Vehicle Classes:</strong>{" "}
+                            {selected.vehicle_classes.join(", ")}
+                          </div>
+                        )}
                       </div>
 
                       <div className="flex flex-wrap gap-2">
@@ -333,7 +374,7 @@ export default function CustomersPage() {
                       <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 flex items-start gap-2 text-sm text-amber-900">
                         <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
                         <div>
-                          <span className="font-semibold">Flags:</span>{" "}
+                          <span className="font-semibold">Warnings / Flags:</span>{" "}
                           {selected.flags.join(", ")}
                         </div>
                       </div>
@@ -352,67 +393,158 @@ export default function CustomersPage() {
                       />
                     </div>
 
-                    <div className="text-xs text-slate-500 flex items-center gap-2">
-                      <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-                      {selected.terms_accepted_at
-                        ? `Rental terms accepted at ${new Date(selected.terms_accepted_at).toLocaleString()}`
-                        : "Rental terms not yet accepted"}
+                    <div className="text-xs text-slate-500 flex flex-wrap items-center gap-4">
+                      <span className="inline-flex items-center gap-1.5">
+                        <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                        {selected.terms_accepted_at
+                          ? `Rental terms accepted at ${new Date(selected.terms_accepted_at).toLocaleString()}`
+                          : "Rental terms not yet accepted"}
+                      </span>
+                      {selected.selfie_code && (
+                        <span>
+                          Selfie Challenge Code: <strong>{selected.selfie_code}</strong>
+                        </span>
+                      )}
                     </div>
                   </div>
 
-                  {/* Private Verification Docs (Owner Only) */}
+                  {/* Every Screening Check (Pass / Warn / Fail) */}
+                  <div className="bg-white border border-slate-200 rounded-xl p-6 shadow-sm space-y-3">
+                    <h3 className="text-base font-bold text-slate-900">
+                      Automated Screening Checks
+                    </h3>
+                    {selected.checks.length === 0 ? (
+                      <p className="text-sm text-slate-500">No verification checks recorded yet.</p>
+                    ) : (
+                      <div className="space-y-2">
+                        {selected.checks.map((chk, idx) => (
+                          <div
+                            key={`${chk.step || "step"}-${chk.check}-${idx}`}
+                            className={`flex items-start justify-between gap-3 p-3 rounded-lg border text-xs ${
+                              CHECK_BADGE_MAP[chk.status] || "bg-slate-50 text-slate-800 border-slate-200"
+                            }`}
+                          >
+                            <div className="flex items-start gap-2">
+                              {chk.status === "pass" ? (
+                                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                              ) : chk.status === "warn" ? (
+                                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                              ) : (
+                                <XCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                              )}
+                              <div>
+                                <div className="font-semibold">
+                                  {chk.step ? `[${chk.step.toUpperCase()}] ` : ""}
+                                  {chk.check}
+                                </div>
+                                <div className="mt-0.5 opacity-90">{chk.reason}</div>
+                              </div>
+                            </div>
+                            <span className="uppercase font-bold text-[10px] px-2 py-0.5 rounded bg-white/70 border border-current shrink-0">
+                              {chk.status}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Private Verification Docs (Front, Back, Selfie - Owner Only) */}
                   <div className="bg-white border border-slate-200 rounded-xl p-6 shadow-sm space-y-4">
                     <h3 className="text-base font-bold text-slate-900">
-                      Private Verification Documents (Owner Only)
+                      Private Verification Documents (Front, Back & Selfie — Owner Only)
                     </h3>
                     {selected.docs.length === 0 ? (
                       <p className="text-sm text-slate-500">No verification documents uploaded yet.</p>
                     ) : (
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                        {selected.docs.map((doc) => (
-                          <div
-                            key={doc.id}
-                            className="border border-slate-200 rounded-lg p-3 space-y-2 bg-slate-50/40"
-                          >
-                            <div className="flex items-center justify-between">
-                              <span className="text-xs font-bold uppercase text-slate-800">
-                                {doc.kind}
-                              </span>
-                              <span className="text-[11px] text-slate-500">
-                                {new Date(doc.created_at).toLocaleDateString()}
-                              </span>
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                        {selected.docs.map((doc) => {
+                          const docFlags = Array.isArray(doc.extracted?.flags)
+                            ? (doc.extracted.flags as string[])
+                            : [];
+                          const docPassed = doc.extracted?.passed;
+                          return (
+                            <div
+                              key={doc.id}
+                              className="border border-slate-200 rounded-lg p-3 space-y-2 bg-slate-50/40"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-xs font-bold uppercase text-slate-800">
+                                  {doc.kind}
+                                </span>
+                                {docPassed === true && (
+                                  <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-100 text-emerald-800">
+                                    PASSED
+                                  </span>
+                                )}
+                                {docPassed === false && (
+                                  <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-rose-100 text-rose-800">
+                                    REJECTED
+                                  </span>
+                                )}
+                              </div>
+                              {doc.file_available ? (
+                                <div className="rounded overflow-hidden border border-slate-200 bg-white">
+                                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                                  <img
+                                    src={`/api/backend/customers/docs/${doc.id}/file`}
+                                    alt={`${doc.kind} verification photo`}
+                                    className="w-full h-44 object-cover"
+                                  />
+                                </div>
+                              ) : (
+                                <div className="h-32 rounded border border-dashed border-slate-300 flex items-center justify-center text-xs text-slate-500 bg-slate-100">
+                                  {doc.retention_deleted_at
+                                    ? `Deleted per retention policy (${new Date(doc.retention_deleted_at).toLocaleDateString()})`
+                                    : "File unavailable"}
+                                </div>
+                              )}
+                              {docFlags.length > 0 && (
+                                <div className="text-[11px] bg-amber-50 border border-amber-200 text-amber-900 rounded p-1.5">
+                                  <strong>Warnings:</strong> {docFlags.join(", ")}
+                                </div>
+                              )}
+                              {Object.keys(doc.extracted || {}).length > 0 && (
+                                <div className="text-xs text-slate-600 space-y-0.5 pt-1">
+                                  {doc.kind === "selfie" ? (
+                                    <>
+                                      <div>
+                                        <strong>Code Read:</strong>{" "}
+                                        {String(doc.extracted.code_read || "N/A")}
+                                      </div>
+                                      <div>
+                                        <strong>Licence Masked:</strong>{" "}
+                                        {String(doc.extracted.licence_masked || "N/A")}
+                                      </div>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <div>
+                                        <strong>Name:</strong>{" "}
+                                        {String(doc.extracted.name || "N/A")}
+                                      </div>
+                                      <div>
+                                        <strong>Licence:</strong>{" "}
+                                        {String(doc.extracted.licence_masked || "N/A")}
+                                      </div>
+                                      <div>
+                                        <strong>DOB / Expiry:</strong>{" "}
+                                        {String(doc.extracted.dob || "N/A")} /{" "}
+                                        {String(doc.extracted.expiry || "N/A")}
+                                      </div>
+                                      <div>
+                                        <strong>Classes:</strong>{" "}
+                                        {Array.isArray(doc.extracted.vehicle_classes)
+                                          ? (doc.extracted.vehicle_classes as string[]).join(", ") || "N/A"
+                                          : "N/A"}
+                                      </div>
+                                    </>
+                                  )}
+                                </div>
+                              )}
                             </div>
-                            {doc.file_available ? (
-                              <div className="rounded overflow-hidden border border-slate-200 bg-white">
-                                {/* eslint-disable-next-line @next/next/no-img-element */}
-                                <img
-                                  src={`/api/backend/customers/docs/${doc.id}/file`}
-                                  alt={`${doc.kind} verification photo`}
-                                  className="w-full h-48 object-cover"
-                                />
-                              </div>
-                            ) : (
-                              <div className="h-32 rounded border border-dashed border-slate-300 flex items-center justify-center text-xs text-slate-500 bg-slate-100">
-                                {doc.retention_deleted_at
-                                  ? `Deleted per retention policy (${new Date(doc.retention_deleted_at).toLocaleDateString()})`
-                                  : "File unavailable"}
-                              </div>
-                            )}
-                            {doc.kind === "licence" && Object.keys(doc.extracted || {}).length > 0 && (
-                              <div className="text-xs text-slate-600 space-y-0.5 pt-1">
-                                <div>
-                                  <strong>Name:</strong> {String(doc.extracted.full_name || "N/A")}
-                                </div>
-                                <div>
-                                  <strong>Expiry:</strong> {String(doc.extracted.expiry_date || "N/A")}
-                                </div>
-                                <div>
-                                  <strong>Class:</strong> {String(doc.extracted.vehicle_class || "N/A")}
-                                </div>
-                              </div>
-                            )}
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     )}
                   </div>
