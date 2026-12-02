@@ -72,6 +72,9 @@ def _ensure_sqlite_columns(target_engine: Engine) -> None:
         "verification_docs": {
             "image_phash": "VARCHAR(64)",
         },
+        "booking_drafts": {
+            "candidate_vehicle_ids_json": "TEXT NOT NULL DEFAULT '[]'",
+        },
     }
 
     insp = inspect(target_engine)

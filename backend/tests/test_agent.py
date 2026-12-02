@@ -51,8 +51,29 @@ def agent_db():
 
 
 def test_tool_loop_happy_path_booking(agent_db):
-    """Test full tool calling chain: check_availability -> create_booking -> create_payment_link -> text response."""
+    """Test full tool calling chain: check_availability -> confirmed create_booking -> create_payment_link -> text response."""
     session, vehicle_id = agent_db
+
+    from app.models import BookingDraft
+    today = datetime.date.today()
+    s_date = today + datetime.timedelta(days=5)
+    e_date = today + datetime.timedelta(days=8)
+
+    # Pre-confirm draft as if user clicked Confirm button
+    session.add(
+        BookingDraft(
+            channel="telegram",
+            chat_id="chat_123",
+            vehicle_type="scooter",
+            vehicle_id=vehicle_id,
+            start_date=s_date,
+            end_date=e_date,
+            customer_name="Rohan",
+            confirmed=True,
+            candidate_vehicle_ids_json=json.dumps([vehicle_id]),
+        )
+    )
+    session.commit()
 
     step_counter = 0
 
@@ -61,17 +82,15 @@ def test_tool_loop_happy_path_booking(agent_db):
         step_counter += 1
 
         if step_counter == 1:
-            # Step 1: Agent checks availability
             return LLMTurnResponse(
                 tool_calls=[
                     ToolCallResult(
                         name="check_availability",
-                        args={"vehicle_type": "scooter", "start_date": "2026-12-01", "end_date": "2026-12-04"},
+                        args={"vehicle_type": "scooter", "start_date": str(s_date), "end_date": str(e_date)},
                     )
                 ]
             )
         elif step_counter == 2:
-            # Step 2: Agent creates booking
             return LLMTurnResponse(
                 tool_calls=[
                     ToolCallResult(
@@ -79,14 +98,13 @@ def test_tool_loop_happy_path_booking(agent_db):
                         args={
                             "vehicle_id": vehicle_id,
                             "customer_name": "Rohan",
-                            "start_date": "2026-12-01",
-                            "end_date": "2026-12-04",
+                            "start_date": str(s_date),
+                            "end_date": str(e_date),
                         },
                     )
                 ]
             )
         elif step_counter == 3:
-            # Step 3: Agent creates payment link
             return LLMTurnResponse(
                 tool_calls=[
                     ToolCallResult(
@@ -96,7 +114,6 @@ def test_tool_loop_happy_path_booking(agent_db):
                 ]
             )
         else:
-            # Step 4: Final response
             return LLMTurnResponse(
                 text="Aapka Activa 6G book ho gaya hai! Advance pay karne ke liye link pe click karein."
             )
@@ -105,23 +122,21 @@ def test_tool_loop_happy_path_booking(agent_db):
         reply = run_turn(
             channel="telegram",
             chat_id="chat_123",
-            user_text="scooter chahiye 3 din ke liye",
+            user_text="scooter chahiye 3 din ke liye, mera naam Rohan hai",
             db=session,
         )
 
         assert "Aapka Activa 6G book ho gaya hai" in reply
         assert step_counter == 4
 
-        # Verify booking was created in DB and quoted
         booking = session.query(Booking).filter(Booking.customer_chat_id == "chat_123").first()
         assert booking is not None
         assert booking.status == "quoted"
-        assert booking.total_amount == 1500.0  # 3 days * 500
-        assert booking.advance_amount == 300.0   # 20% of 1500
+        assert booking.total_amount == 1500.0
+        assert booking.advance_amount == 300.0
 
-        # Verify messages saved
         messages = session.query(Message).filter(Message.chat_id == "chat_123").all()
-        assert len(messages) == 2  # user and assistant
+        assert len(messages) == 2
 
 
 def test_step_cap_stops_infinite_tool_loop(agent_db):

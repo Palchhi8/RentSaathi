@@ -215,6 +215,25 @@ def test_does_not_duplicate_booking_when_call_fails_after_tool_ran(llm_db):
     session, vehicle = llm_db
     adapter = InMemoryChannelAdapter()
 
+    from app.models import BookingDraft
+    today = datetime.date.today()
+    s_date = today + datetime.timedelta(days=2)
+    e_date = today + datetime.timedelta(days=5)
+    session.add(
+        BookingDraft(
+            channel="telegram",
+            chat_id="cust_palchhi",
+            vehicle_type="scooter",
+            vehicle_id=vehicle.id,
+            start_date=s_date,
+            end_date=e_date,
+            customer_name="Palchhi",
+            confirmed=True,
+            candidate_vehicle_ids_json=json.dumps([vehicle.id]),
+        )
+    )
+    session.commit()
+
     mock_client = MagicMock()
     step = 0
 
@@ -228,8 +247,8 @@ def test_does_not_duplicate_booking_when_call_fails_after_tool_ran(llm_db):
                 args={
                     "vehicle_id": vehicle.id,
                     "customer_name": "Palchhi",
-                    "start_date": "2026-12-03",
-                    "end_date": "2026-12-06",
+                    "start_date": str(s_date),
+                    "end_date": str(e_date),
                 },
             )
             return SimpleNamespace(text=None, function_calls=[fc])
@@ -243,8 +262,8 @@ def test_does_not_duplicate_booking_when_call_fails_after_tool_ran(llm_db):
                 args={
                     "vehicle_id": vehicle.id,
                     "customer_name": "Palchhi",
-                    "start_date": "2026-12-03",
-                    "end_date": "2026-12-06",
+                    "start_date": str(s_date),
+                    "end_date": str(e_date),
                 },
             )
             return SimpleNamespace(text=None, function_calls=[fc])
@@ -320,4 +339,4 @@ def test_telegram_sends_typing_indicator_while_working():
 
     mock_bot.send_chat_action.assert_called()
     assert mock_bot.send_chat_action.call_args.kwargs["chat_id"] == 98765
-    mock_bot.send_message.assert_awaited_once_with(chat_id=98765, text="Haan ji!")
+    mock_bot.send_message.assert_awaited_once_with(chat_id=98765, text="Haan ji!", parse_mode="HTML")

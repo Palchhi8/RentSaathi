@@ -19,7 +19,8 @@ from telegram import (
     ReplyKeyboardRemove,
     Update,
 )
-from telegram.constants import ChatAction
+from telegram.constants import ChatAction, ParseMode
+from telegram.error import BadRequest
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -79,10 +80,27 @@ class TelegramAdapter(ChannelAdapter):
 
     # ChannelAdapter Protocol implementations
     async def send_text(self, chat_id: str, text: str) -> bool:
-        """Send plain text message to Telegram chat."""
+        """Send HTML-formatted text message to Telegram chat with plain fallback on malformed markup."""
         try:
-            await self.bot.send_message(chat_id=int(chat_id), text=text)
+            await self.bot.send_message(
+                chat_id=int(chat_id),
+                text=text,
+                parse_mode=ParseMode.HTML,
+            )
             return True
+        except BadRequest as e:
+            logger.warning("Telegram HTML BadRequest for chat %s (%s); retrying plain text.", chat_id, e)
+            try:
+                from app.agent.templates import strip_html_tags
+
+                await self.bot.send_message(
+                    chat_id=int(chat_id),
+                    text=strip_html_tags(text),
+                )
+                return True
+            except Exception as inner_e:
+                logger.exception("Plain fallback failed for chat %s: %s", chat_id, inner_e)
+                return False
         except Exception as e:
             logger.exception("Failed to send telegram text to chat %s: %s", chat_id, e)
             return False
@@ -93,14 +111,19 @@ class TelegramAdapter(ChannelAdapter):
         text: str,
         button_label: str = "Share Phone Number",
     ) -> bool:
-        """Send message with native Telegram contact-sharing button."""
+        """Send message with native Telegram contact-sharing button using HTML parse mode."""
         try:
             markup = ReplyKeyboardMarkup(
                 [[KeyboardButton(text=button_label, request_contact=True)]],
                 resize_keyboard=True,
                 one_time_keyboard=True,
             )
-            await self.bot.send_message(chat_id=int(chat_id), text=text, reply_markup=markup)
+            await self.bot.send_message(
+                chat_id=int(chat_id),
+                text=text,
+                reply_markup=markup,
+                parse_mode=ParseMode.HTML,
+            )
             return True
         except Exception as e:
             logger.exception("Failed to send contact request to chat %s: %s", chat_id, e)
@@ -173,7 +196,12 @@ class TelegramAdapter(ChannelAdapter):
                 else:
                     keyboard.append([InlineKeyboardButton(text=label, callback_data=val)])
             markup = InlineKeyboardMarkup(keyboard)
-            await self.bot.send_message(chat_id=int(chat_id), text=text, reply_markup=markup)
+            await self.bot.send_message(
+                chat_id=int(chat_id),
+                text=text,
+                reply_markup=markup,
+                parse_mode=ParseMode.HTML,
+            )
             return True
         except Exception as e:
             logger.exception("Failed to send telegram buttons to chat %s: %s", chat_id, e)
@@ -293,6 +321,21 @@ class TelegramAdapter(ChannelAdapter):
                         await self.send_text(chat_id=str(query.message.chat_id), text=prompt_msg)
                 finally:
                     db.close()
+        elif data.startswith("draft:"):
+            action = data.split(":", 1)[1].strip().lower()
+            chat_id = str(query.message.chat_id) if query.message else str(update.effective_chat.id)
+            await query.answer("Confirmed!" if action == "confirm" else "Ready to edit.")
+            from app.services.conversation import handle_incoming
+
+            cmd = "/draft_confirm" if action == "confirm" else "/draft_change"
+            reply = await handle_incoming(
+                channel="telegram",
+                chat_id=chat_id,
+                text=cmd,
+                adapter=self,
+            )
+            if reply and reply.get("text") and not reply.get("already_sent"):
+                await self.send_text(chat_id=chat_id, text=reply["text"])
         elif data.startswith("terms:"):
             action = data.split(":", 1)[1].strip().lower()
             chat_id = str(query.message.chat_id) if query.message else str(update.effective_chat.id)
@@ -333,6 +376,7 @@ class TelegramAdapter(ChannelAdapter):
                 chat_id=int(chat_id),
                 text=reply["text"],
                 reply_markup=ReplyKeyboardRemove(),
+                parse_mode=ParseMode.HTML,
             )
 
     async def _on_text_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

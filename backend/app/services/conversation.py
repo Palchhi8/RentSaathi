@@ -17,16 +17,28 @@ import numpy as np
 from sqlalchemy.orm import Session
 
 from app.agent.loop import (
+    clear_booking_draft,
     detect_message_language,
+    get_or_create_booking_draft,
     get_or_create_chat_state,
     run_turn,
 )
-from app.agent.tools import tool_escalate_to_owner
+from app.agent.templates import (
+    escape_html,
+    render_payment_link_html,
+    render_verification_prompt_html,
+)
+from app.agent.tools import (
+    tool_create_booking,
+    tool_create_payment_link,
+    tool_escalate_to_owner,
+)
 from app.channels.base import ChannelAdapter
 from app.db import SessionLocal
 from app.logging_config import booking_log_context
 from app.models import (
     Booking,
+    BookingDraft,
     ChatState,
     CustomerProfile,
     DamageReport,
@@ -471,15 +483,7 @@ async def _send_verification_step_prompt(
     db.commit()
 
     if next_step == "awaiting_phone":
-        if lang == "hindi":
-            msg = f"{prefix_msg}बुकिंग कन्फ़र्म करने से पहले कृपया नीचे दिए गए 'Share Phone Number' बटन से अपना फ़ोन नंबर साझा करें।"
-        elif lang == "hinglish":
-            msg = f"{prefix_msg}Booking confirm karne se pehle kripya neeche diye gaye 'Share Phone Number' button se apna phone number share karein."
-        else:
-            msg = (
-                f"{prefix_msg}Before we confirm your booking, please share your phone number "
-                "using the 'Share Phone Number' button below."
-            )
+        msg = render_verification_prompt_html(lang, "awaiting_phone", prefix=prefix_msg)
         already_sent = False
         if adapter and hasattr(adapter, "send_contact_request"):
             already_sent = await adapter.send_contact_request(
@@ -490,53 +494,22 @@ async def _send_verification_step_prompt(
         return {"type": "verification_prompt", "step": "awaiting_phone", "text": msg, "already_sent": already_sent}
 
     if next_step == "awaiting_front":
-        if lang == "hindi":
-            msg = f"{prefix_msg}धन्यवाद! अब कृपया अपने ड्राइविंग लाइसेंस के सामने (FRONT) हिस्से की स्पष्ट फ़ोटो भेजें (सभी चारों कोने दिखने चाहिए)।"
-        elif lang == "hinglish":
-            msg = f"{prefix_msg}Shukriya! Ab kripya apne driving licence ke FRONT side ki clear photo bhejein (poore card ke 4 corners visible hone chahiye)."
-        else:
-            msg = (
-                f"{prefix_msg}Thank you! Now please send a clear photo of the FRONT side of your driving licence "
-                "(ensure all 4 corners are visible without glare or blur)."
-            )
+        msg = render_verification_prompt_html(lang, "awaiting_front", prefix=prefix_msg)
         return {"type": "verification_prompt", "step": "awaiting_front", "text": msg, "already_sent": False}
 
     if next_step == "awaiting_back":
-        if lang == "hindi":
-            msg = f"{prefix_msg}लाइसेंस का फ्रंट सत्यापित हो गया! अब कृपया अपने ड्राइविंग लाइसेंस के पीछे (BACK) हिस्से की स्पष्ट फ़ोटो भेजें।"
-        elif lang == "hinglish":
-            msg = f"{prefix_msg}Licence front check ho gaya! Ab kripya apne driving licence ke BACK side ki clear photo bhejein."
-        else:
-            msg = (
-                f"{prefix_msg}Front of driving licence checked! Now please send a clear photo of the BACK side "
-                "of your driving licence."
-            )
+        msg = render_verification_prompt_html(lang, "awaiting_back", prefix=prefix_msg)
         return {"type": "verification_prompt", "step": "awaiting_back", "text": msg, "already_sent": False}
 
     if next_step == "awaiting_selfie":
-        code = profile.selfie_code
-        if lang == "hindi":
-            msg = (
-                f"{prefix_msg}बढ़िया! अब एक सेल्फ़ी भेजें जिसमें आपका चेहरा, आपका ड्राइविंग लाइसेंस कार्ड, "
-                f"और कागज़ पर साफ़ लिखा यह कोड दिखाई दे: **{code}**"
-            )
-        elif lang == "hinglish":
-            msg = (
-                f"{prefix_msg}Badhiya! Ab ek selfie bhejein jisme aapka face, driving licence card, "
-                f"aur ek paper par likha yeh code visible ho: **{code}**"
-            )
-        else:
-            msg = (
-                f"{prefix_msg}Great! Now please send a selfie holding your driving licence AND a piece of paper "
-                f"clearly showing this code: **{code}**"
-            )
+        msg = render_verification_prompt_html(
+            lang, "awaiting_selfie", selfie_code=profile.selfie_code, prefix=prefix_msg
+        )
         return {"type": "verification_prompt", "step": "awaiting_selfie", "text": msg, "already_sent": False}
 
     if next_step == "awaiting_terms":
         terms = (getattr(shop_settings, "rental_terms_text", "") or "").strip()
-        if not terms:
-            terms = "Please confirm that you accept our rental terms and vehicle care responsibilities."
-        msg = f"{prefix_msg}Please review and accept our Rental Terms to proceed:\n\n{terms}"
+        msg = render_verification_prompt_html(lang, "awaiting_terms", terms_text=terms, prefix=prefix_msg)
         already_sent = False
         if adapter:
             already_sent = await adapter.send_buttons(
@@ -583,23 +556,31 @@ async def _send_verification_step_prompt(
         if razorpay_mode() != "not_configured":
             try:
                 pay_res = create_razorpay_payment_link(db, quoted.id)
+                pay_html = render_payment_link_html(
+                    lang=lang,
+                    booking_id=int(pay_res["booking_id"]),
+                    advance=float(pay_res.get("advance_amount", 0.0)),
+                    deposit=float(pay_res.get("deposit_amount", 0.0)),
+                    total_due_now=float(pay_res.get("amount", 0.0)),
+                    payment_url=str(pay_res.get("payment_url", "")),
+                    is_test_mode=(pay_res.get("mode") == "test"),
+                )
+                pref_safe = escape_html(prefix_msg)
                 return {
                     "type": "verification_completed",
                     "step": "completed",
-                    "text": (
-                        f"{prefix_msg}✅ Verification documents and terms submitted for owner approval!\n\n"
-                        f"{pay_res['message']}"
-                    ),
+                    "text": f"{pref_safe}✅ Verification documents and terms submitted for owner approval!\n\n{pay_html}",
                     "already_sent": False,
                 }
             except Exception as e:
                 logger.warning("Could not create post-verification payment link for booking #%s: %s", quoted.id, e)
 
+    pref_safe = escape_html(prefix_msg)
     return {
         "type": "verification_completed",
         "step": "completed",
         "text": (
-            f"{prefix_msg}✅ Verification documents and rental terms submitted! "
+            f"{pref_safe}✅ Verification documents and rental terms submitted! "
             "The shop owner will review and approve your profile before confirming the booking."
         ),
         "already_sent": False,
@@ -709,7 +690,7 @@ async def handle_incoming(
                     )
                     lang = detect_message_language(last_user_msg.content) if last_user_msg else "english"
 
-                # Clear ONLY conversation history & unconsumed tool log (keep bookings, photos, language pref)
+                # Clear ONLY conversation history, draft, & tool log (keep bookings, photos, language pref)
                 session.query(Message).filter(
                     Message.channel == channel_clean,
                     Message.chat_id == chat_id_clean,
@@ -717,6 +698,10 @@ async def handle_incoming(
                 session.query(ToolExecution).filter(
                     ToolExecution.channel == channel_clean,
                     ToolExecution.chat_id == chat_id_clean,
+                ).delete(synchronize_session=False)
+                session.query(BookingDraft).filter(
+                    BookingDraft.channel == channel_clean,
+                    BookingDraft.chat_id == chat_id_clean,
                 ).delete(synchronize_session=False)
                 session.commit()
 
@@ -764,6 +749,90 @@ async def handle_incoming(
                     }
                 except Exception as e:
                     return {"type": "command", "text": f"Error applying damage charge: {str(e)}"}
+
+            elif cleaned_text in ("/draft_confirm", "/draft_change"):
+                lang = _get_chat_language(session, channel_clean, chat_id_clean)
+                draft = get_or_create_booking_draft(session, channel_clean, chat_id_clean)
+                if cleaned_text == "/draft_change":
+                    clear_booking_draft(session, draft)
+                    if lang == "hindi":
+                        chg_msg = "कोई बात नहीं! कृपया बताएं आप वाहन, तारीखें या नाम में क्या बदलना चाहते हैं?"
+                    elif lang == "hinglish":
+                        chg_msg = "Koi baat nahi! Kripya batayein aap vehicle, dates, ya naam mein kya badalna chahte hain?"
+                    else:
+                        chg_msg = "No problem! What would you like to change (vehicle, dates, or name)?"
+                    return {"type": "draft_change", "text": chg_msg, "already_sent": False}
+
+                # /draft_confirm -> create booking ONLY after Confirm button press
+                if not (draft.vehicle_id and draft.start_date and draft.end_date and draft.customer_name):
+                    if lang == "hindi":
+                        miss_msg = "बुकिंग के लिए कृपया वाहन, तारीखें और अपना नाम दोबारा बताएं।"
+                    elif lang == "hinglish":
+                        miss_msg = "Booking ke liye kripya vehicle, dates aur apna naam batayein."
+                    else:
+                        miss_msg = "Some booking details are missing. Please share the vehicle, dates, and your name."
+                    return {"type": "draft_incomplete", "text": miss_msg, "already_sent": False}
+
+                draft.confirmed = True
+                session.commit()
+                booked = tool_create_booking(
+                    db=session,
+                    vehicle_id=int(draft.vehicle_id),
+                    customer_name=str(draft.customer_name),
+                    start_date=str(draft.start_date),
+                    end_date=str(draft.end_date),
+                    channel=channel_clean,
+                    chat_id=chat_id_clean,
+                )
+                if booked.get("error"):
+                    draft.confirmed = False
+                    session.commit()
+                    return {
+                        "type": "draft_error",
+                        "text": escape_html(str(booked["error"])),
+                        "already_sent": False,
+                    }
+
+                booking_id = int(booked["booking_id"])
+                clear_booking_draft(session, draft)
+
+                if getattr(shop_settings, "verification_required", False):
+                    profile = get_or_create_customer_profile(
+                        session, channel_clean, chat_id_clean, full_name=booked.get("customer_name")
+                    )
+                    if not is_verification_submitted(session, profile):
+                        v_prompt = await _send_verification_step_prompt(
+                            session,
+                            channel_clean,
+                            chat_id_clean,
+                            profile,
+                            shop_settings,
+                            adapter,
+                            prefix_msg=f"Booking #{booking_id} saved! ",
+                        )
+                        return v_prompt
+
+                pay_res = tool_create_payment_link(session, booking_id)
+                if pay_res.get("status") == "success":
+                    pay_msg = render_payment_link_html(
+                        lang=lang,
+                        booking_id=booking_id,
+                        advance=float(pay_res.get("advance_amount", booked.get("advance_amount", 0.0))),
+                        deposit=float(pay_res.get("deposit_amount", booked.get("deposit_amount", 0.0))),
+                        total_due_now=float(pay_res.get("amount", booked.get("advance_amount", 0.0))),
+                        payment_url=str(pay_res.get("payment_url", "")),
+                        is_test_mode=(pay_res.get("mode") == "test"),
+                    )
+                    return {"type": "booking_created", "booking_id": booking_id, "text": pay_msg, "already_sent": False}
+
+                vname_safe = escape_html(booked.get("vehicle_name", "Vehicle"))
+                if lang == "hindi":
+                    conf_msg = f"✅ <b>बुकिंग #{booking_id}</b> (<b>{vname_safe}</b>) दर्ज हो गई है! भुगतान लिंक के लिए दुकान के मालिक को सूचित किया गया है।"
+                elif lang == "hinglish":
+                    conf_msg = f"✅ <b>Booking #{booking_id}</b> (<b>{vname_safe}</b>) create ho gayi hai! Payment link ke liye shop owner ko notify kiya gaya hai."
+                else:
+                    conf_msg = f"✅ <b>Booking #{booking_id}</b> for <b>{vname_safe}</b> has been created! The shop owner will assist with payment confirmation shortly."
+                return {"type": "booking_created", "booking_id": booking_id, "text": conf_msg, "already_sent": False}
 
             elif cleaned_text in ("/terms_accept", "/terms_decline"):
                 profile = get_or_create_customer_profile(session, channel_clean, chat_id_clean)
@@ -1128,13 +1197,28 @@ async def handle_incoming(
                             ),
                         }
 
+            turn_meta: Dict[str, Any] = {}
             reply_text = run_turn(
                 channel=channel_clean,
                 chat_id=chat_id_clean,
                 user_text=text.strip(),
                 db=session,
                 adapter=adapter,
+                _meta_out=turn_meta,
             )
+
+            # Send Confirm / Change inline buttons when BookingDraft summary awaits customer confirmation
+            if turn_meta.get("buttons") and adapter:
+                await adapter.send_buttons(
+                    chat_id=chat_id_clean,
+                    text=reply_text,
+                    buttons=turn_meta["buttons"],
+                )
+                return {
+                    "type": "draft_confirmation",
+                    "text": reply_text,
+                    "already_sent": True,
+                }
 
             # If verification was just triggered (e.g. awaiting_phone), prompt with channel contact button
             if getattr(shop_settings, "verification_required", False):

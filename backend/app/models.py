@@ -262,3 +262,22 @@ class VerificationDoc(Base):
     )
 
     profile: Mapped["CustomerProfile"] = relationship("CustomerProfile", back_populates="docs")
+
+
+class BookingDraft(Base):
+    __tablename__ = "booking_drafts"
+    __table_args__ = (UniqueConstraint("channel", "chat_id", name="uq_booking_draft_channel_chat"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    channel: Mapped[str] = mapped_column(String(20), index=True)
+    chat_id: Mapped[str] = mapped_column(String(100), index=True)
+    vehicle_type: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    vehicle_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    start_date: Mapped[Optional[datetime.date]] = mapped_column(Date, nullable=True)
+    end_date: Mapped[Optional[datetime.date]] = mapped_column(Date, nullable=True)
+    customer_name: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    confirmed: Mapped[bool] = mapped_column(Boolean, default=False)
+    candidate_vehicle_ids_json: Mapped[str] = mapped_column(Text, default="[]")
+    updated_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow
+    )
