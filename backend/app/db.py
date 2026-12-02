@@ -88,6 +88,39 @@ def _ensure_sqlite_columns(target_engine: Engine) -> None:
                     conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {ddl}"))
 
 
+def clean_polluted_message_rows(target_engine: Optional[Engine] = None) -> int:
+    """One-time startup cleanup removing any Message rows with tool-call or function-call artifacts."""
+    eng = target_engine or engine
+    insp = inspect(eng)
+    if not insp.has_table("messages"):
+        return 0
+    deleted = 0
+    with eng.begin() as conn:
+        rows = conn.execute(text("SELECT id, role, content FROM messages")).fetchall()
+        bad_ids: list[int] = []
+        for row_id, role, content in rows:
+            role_str = (role or "").strip().lower()
+            content_str = (content or "").lower()
+            if role_str not in ("user", "assistant") or any(
+                marker in content_str
+                for marker in (
+                    "[tool call",
+                    "[tool result",
+                    "function_call",
+                    "function_response",
+                    "thought_signature",
+                    "\"tool_call\"",
+                    "tool_call:",
+                )
+            ):
+                bad_ids.append(row_id)
+        if bad_ids:
+            placeholders = ",".join(str(int(i)) for i in bad_ids)
+            conn.execute(text(f"DELETE FROM messages WHERE id IN ({placeholders})"))
+            deleted = len(bad_ids)
+    return deleted
+
+
 def init_db(engine_override: Optional[Engine] = None) -> None:
     """
     Initialize database schema.
@@ -98,6 +131,7 @@ def init_db(engine_override: Optional[Engine] = None) -> None:
     target_engine = engine_override or engine
     Base.metadata.create_all(bind=target_engine)
     _ensure_sqlite_columns(target_engine)
+    clean_polluted_message_rows(target_engine)
 
 
 def get_db() -> Generator[Session, None, None]:

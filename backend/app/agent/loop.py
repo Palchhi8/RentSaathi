@@ -100,12 +100,14 @@ class LLMTurnResponse:
         is_error: bool = False,
         error_detail: Optional[str] = None,
         retry_count: int = 0,
+        raw_model_content: Optional[Any] = None,
     ):
         self.text = text
         self.tool_calls = tool_calls or []
         self.is_error = is_error
         self.error_detail = error_detail
         self.retry_count = retry_count
+        self.raw_model_content = raw_model_content
 
 
 # --- Output Filter for Leaked Tool Calls / Raw JSON ---
@@ -603,10 +605,14 @@ def _is_disallowed_history_message(content: str) -> bool:
 def _load_sanitized_history(
     db: Session, channel: str, chat_id: str, limit: int = HISTORY_LIMIT
 ) -> Tuple[List[Dict[str, str]], Optional[str]]:
-    """Load up to the last `limit` sanitized messages cleanly."""
+    """Load up to the last `limit` plain-text user/assistant messages trimmed on message boundaries."""
     rows = (
         db.query(Message)
-        .filter(Message.channel == channel, Message.chat_id == chat_id)
+        .filter(
+            Message.channel == channel,
+            Message.chat_id == chat_id,
+            Message.role.in_(("user", "assistant")),
+        )
         .order_by(Message.id.desc())
         .limit(limit)
         .all()
@@ -617,17 +623,15 @@ def _load_sanitized_history(
     prev_assistant_text: Optional[str] = None
     for idx, row in enumerate(rows):
         content = (row.content or "").strip()
+        if not content or _is_disallowed_history_message(content):
+            continue
         if row.role == "assistant":
-            if _is_disallowed_history_message(content):
-                continue
             if sanitized and sanitized[-1]["role"] == "assistant" and sanitized[-1]["content"] == content:
                 continue
             if idx < len(rows) - 1:
                 prev_assistant_text = content
             sanitized.append({"role": "assistant", "content": content})
         elif row.role == "user":
-            if not content:
-                continue
             sanitized.append({"role": "user", "content": content})
 
     return sanitized, prev_assistant_text
@@ -718,16 +722,107 @@ def _extract_language_from_messages(messages: List[Dict[str, Any]]) -> str:
     return detect_message_language(user_texts[-1] if user_texts else "")
 
 
+def _describe_sdk_part(part: Any) -> Dict[str, Any]:
+    """Summarize an SDK Content part's type and metadata for diagnostic logging without secrets."""
+    info: Dict[str, Any] = {}
+    if getattr(part, "function_call", None) is not None:
+        fc = part.function_call
+        info["type"] = "function_call"
+        info["name"] = getattr(fc, "name", None)
+        info["has_thought_signature"] = bool(getattr(part, "thought_signature", None))
+    elif getattr(part, "function_response", None) is not None:
+        fr = part.function_response
+        info["type"] = "function_response"
+        info["name"] = getattr(fr, "name", None)
+    elif getattr(part, "thought", False):
+        info["type"] = "thought"
+        info["has_thought_signature"] = bool(getattr(part, "thought_signature", None))
+    elif getattr(part, "text", None) is not None:
+        info["type"] = "text"
+        info["length"] = len(str(part.text))
+    else:
+        info["type"] = type(part).__name__
+    return info
+
+
+def _summarize_contents_structure(gemini_contents: List[Any]) -> List[Dict[str, Any]]:
+    """Return roles and part-type metadata across contents without logging secrets or user data."""
+    summary: List[Dict[str, Any]] = []
+    for idx, item in enumerate(gemini_contents):
+        parts = getattr(item, "parts", None) or []
+        summary.append(
+            {
+                "index": idx,
+                "role": getattr(item, "role", None),
+                "parts": [_describe_sdk_part(p) for p in parts],
+            }
+        )
+    return summary
+
+
+def _is_thought_signature_400_error(exc: Exception) -> bool:
+    """Detect Gemini 400 errors caused by a missing thought_signature in functionCall parts."""
+    msg = str(exc).lower()
+    if "thought_signature" not in msg:
+        return False
+    code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    return code == 400 or "400" in msg or "invalid_argument" in msg
+
+
+def _build_text_only_gemini_contents(messages: List[Dict[str, Any]], types_mod: Any) -> List[Any]:
+    """Build Gemini contents exclusively from sanitized plain-text user/assistant messages."""
+    text_contents: List[Any] = []
+    for m in messages:
+        role = m.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        content = str(m.get("content", "")).strip()
+        if not content or _is_disallowed_history_message(content):
+            continue
+        gemini_role = "user" if role == "user" else "model"
+        text_contents.append(
+            types_mod.Content(
+                role=gemini_role,
+                parts=[types_mod.Part.from_text(text=content)],
+            )
+        )
+    return text_contents
+
+
+def _extract_llm_turn_response(response: Any) -> LLMTurnResponse:
+    """Extract raw SDK Content, ordered tool calls, and text cleanly without modifying Content parts."""
+    candidates = getattr(response, "candidates", None) or []
+    raw_model_content = getattr(candidates[0], "content", None) if candidates else None
+
+    tool_calls: List[ToolCallResult] = []
+    fn_calls = getattr(response, "function_calls", None)
+    if fn_calls:
+        for fc in fn_calls:
+            args_dict = dict(fc.args) if getattr(fc, "args", None) else {}
+            tool_calls.append(ToolCallResult(name=fc.name, args=args_dict))
+    elif raw_model_content and getattr(raw_model_content, "parts", None):
+        for part in raw_model_content.parts:
+            fc = getattr(part, "function_call", None)
+            if fc is not None:
+                args_dict = dict(fc.args) if getattr(fc, "args", None) else {}
+                tool_calls.append(ToolCallResult(name=fc.name, args=args_dict))
+
+    text = None if tool_calls else (getattr(response, "text", None) or None)
+    return LLMTurnResponse(text=text, tool_calls=tool_calls, raw_model_content=raw_model_content)
+
+
 def _call_llm_turn(messages: List[Dict[str, Any]], tools: List[Dict[str, Any]]) -> LLMTurnResponse:
     """
     Call Gemini API with structured function declarations, AUTO calling mode, and temperature 0.2.
+    Preserves SDK Content objects unchanged inside the current turn and builds cross-turn history
+    exclusively from plain text.
     """
     if not settings.llm_api_key:
         target_lang = _extract_language_from_messages(messages)
         user_texts = [
             str(m["content"]).lower()
             for m in messages
-            if m["role"] == "user" and not str(m["content"]).startswith(("[Tool Result:", "SYSTEM NOTE:"))
+            if m["role"] == "user" and not str(m.get("content", "")).startswith(("[Tool Result:", "SYSTEM NOTE:"))
         ]
         last_user = user_texts[-1] if user_texts else ""
 
@@ -777,62 +872,49 @@ def _call_llm_turn(messages: List[Dict[str, Any]], tools: List[Dict[str, Any]]) 
             function_calling_config=types.FunctionCallingConfig(mode="AUTO")
         )
 
-        gemini_contents = []
+        gemini_contents: List[Any] = []
         extra_system_blocks: List[str] = []
-        last_tool_name = ""
 
         for m in messages:
-            role = m["role"]
-            content = str(m["content"])
+            role = m.get("role")
             if role == "system":
+                content = str(m.get("content", ""))
                 if content.strip() and content.strip() != SYSTEM_PROMPT.strip():
                     extra_system_blocks.append(content.strip())
                 continue
 
-            # Convert internal tool records into true SDK FunctionCall / FunctionResponse Parts
-            tc_match = re.match(r"^\[Tool Call:\s*([a-zA-Z0-9_]+)\((.*)\)\]$", content.strip(), re.DOTALL)
-            if role == "assistant" and tc_match:
-                last_tool_name = tc_match.group(1)
-                try:
-                    parsed_args = json.loads(tc_match.group(2))
-                except Exception:
-                    parsed_args = {}
-                gemini_contents.append(
-                    types.Content(
-                        role="model",
-                        parts=[types.Part.from_function_call(name=last_tool_name, args=parsed_args)],
-                    )
-                )
+            if role == "raw_model_content":
+                # Preserve exact SDK response.candidates[0].content unchanged (including thought_signature)
+                raw_sdk_content = m.get("content")
+                if raw_sdk_content is not None:
+                    gemini_contents.append(raw_sdk_content)
                 continue
 
-            tr_match = re.match(r"^\[Tool Result:\s*(.*)\]$", content.strip(), re.DOTALL)
-            if role == "user" and tr_match:
-                try:
-                    parsed_resp = json.loads(tr_match.group(1))
-                    if not isinstance(parsed_resp, dict):
-                        parsed_resp = {"result": parsed_resp}
-                except Exception:
-                    parsed_resp = {"raw": tr_match.group(1)}
-                gemini_contents.append(
-                    types.Content(
-                        role="user",
-                        parts=[
-                            types.Part.from_function_response(
-                                name=last_tool_name or "tool",
-                                response=parsed_resp,
-                            )
-                        ],
-                    )
-                )
+            if role == "tool_responses":
+                # Append all function responses after their calls in exact call order
+                ordered_responses = m.get("responses") or []
+                if ordered_responses:
+                    resp_parts = [
+                        types.Part.from_function_response(
+                            name=str(resp_name),
+                            response=resp_payload if isinstance(resp_payload, dict) else {"result": resp_payload},
+                        )
+                        for resp_name, resp_payload in ordered_responses
+                    ]
+                    gemini_contents.append(types.Content(role="user", parts=resp_parts))
                 continue
 
-            gemini_role = "user" if role == "user" else "model"
-            gemini_contents.append(
-                types.Content(
-                    role=gemini_role,
-                    parts=[types.Part.from_text(text=content)],
+            if role in ("user", "assistant"):
+                content = str(m.get("content", "")).strip()
+                if not content or _is_disallowed_history_message(content):
+                    continue
+                gemini_role = "user" if role == "user" else "model"
+                gemini_contents.append(
+                    types.Content(
+                        role=gemini_role,
+                        parts=[types.Part.from_text(text=content)],
+                    )
                 )
-            )
 
         state_suffix = ("\n\n" + "\n\n".join(extra_system_blocks)) if extra_system_blocks else ""
         system_with_date = (
@@ -848,19 +930,26 @@ def _call_llm_turn(messages: List[Dict[str, Any]], tools: List[Dict[str, Any]]) 
             temperature=0.2,
         )
 
-        response = generate_content_with_resilience(
-            contents=gemini_contents,
-            config=config,
-        )
-
-        tool_calls = []
-        if response.function_calls:
-            for fc in response.function_calls:
-                args_dict = dict(fc.args) if fc.args else {}
-                tool_calls.append(ToolCallResult(name=fc.name, args=args_dict))
-
-        text = None if tool_calls else (response.text if response.text else None)
-        return LLMTurnResponse(text=text, tool_calls=tool_calls)
+        try:
+            response = generate_content_with_resilience(
+                contents=gemini_contents,
+                config=config,
+            )
+            return _extract_llm_turn_response(response)
+        except Exception as call_exc:
+            if _is_thought_signature_400_error(call_exc):
+                structure = _summarize_contents_structure(gemini_contents)
+                logger.error(
+                    "Gemini 400 thought_signature error; contents structure=%s; rebuilding from text-only history for single retry",
+                    json.dumps(structure),
+                )
+                text_only_contents = _build_text_only_gemini_contents(messages, types)
+                retry_response = generate_content_with_resilience(
+                    contents=text_only_contents,
+                    config=config,
+                )
+                return _extract_llm_turn_response(retry_response)
+            raise
 
     except LLMCallExhaustedError as e:
         logger.error("LLM provider exhausted retries (retry_count=%d): %s", e.retry_count, str(e))
@@ -981,14 +1070,6 @@ def run_turn(
             except Exception:
                 parsed_res = {"raw": pt.result_json}
             prior_tool_cache[cache_key] = parsed_res
-            formatted_messages.append({
-                "role": "assistant",
-                "content": f"[Tool Call: {pt.tool_name}({pt.args_json})]",
-            })
-            formatted_messages.append({
-                "role": "user",
-                "content": f"[Tool Result: {pt.result_json}]",
-            })
 
         reply_text = ""
         turn_failed = False
@@ -1040,6 +1121,8 @@ def run_turn(
                 break
 
             if llm_response.tool_calls:
+                step_responses: List[Tuple[str, Dict[str, Any]]] = []
+                legacy_tool_trace: List[Dict[str, str]] = []
                 for tc in llm_response.tool_calls:
                     canonical_args = json.dumps(tc.args or {}, sort_keys=True)
                     cache_key = f"{tc.name}:{canonical_args}"
@@ -1109,6 +1192,7 @@ def run_turn(
                                         "end_date": str(e_d),
                                     }
                                     tools_called_log.append({"tool": tc.name, "args": tc.args, "result": tool_res})
+                                    step_responses.append((tc.name, tool_res))
                                     break
                             else:
                                 # Already confirmed -> run idempotent booking tool
@@ -1171,13 +1255,15 @@ def run_turn(
                         last_payment_result = tool_res
 
                     tools_called_log.append({"tool": tc.name, "args": tc.args, "result": tool_res})
-                    formatted_messages.append({
+                    resp_dict = tool_res if isinstance(tool_res, dict) else {"result": tool_res}
+                    step_responses.append((tc.name, resp_dict))
+                    legacy_tool_trace.append({
                         "role": "assistant",
                         "content": f"[Tool Call: {tc.name}({canonical_args})]",
                     })
-                    formatted_messages.append({
+                    legacy_tool_trace.append({
                         "role": "user",
-                        "content": f"[Tool Result: {json.dumps(tool_res)}]",
+                        "content": f"[Tool Result: {json.dumps(resp_dict)}]",
                     })
 
                     if tc.name == "escalate_to_owner":
@@ -1185,6 +1271,15 @@ def run_turn(
 
                 if reply_text or confirmation_pending:
                     break
+
+                raw_model_content = getattr(llm_response, "raw_model_content", None)
+                if raw_model_content is not None:
+                    # Keep the exact SDK Content object first, followed by all responses in call order
+                    formatted_messages.append({"role": "raw_model_content", "content": raw_model_content})
+                    formatted_messages.append({"role": "tool_responses", "responses": step_responses})
+                else:
+                    # Headless/unit-test mock without SDK Content object
+                    formatted_messages.extend(legacy_tool_trace)
 
             elif llm_response.text:
                 candidate = llm_response.text.strip()
